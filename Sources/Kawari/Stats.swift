@@ -92,6 +92,21 @@ enum StatsRange: Int, CaseIterable, Sendable {
 
 /// 统计窗口的汇总指标
 struct StatsSummary: Equatable, Sendable {
+    struct Bucket: Equatable, Sendable {
+        var label: String
+        var tokens: Int
+        var requests: Int
+        var isCurrent: Bool
+    }
+
+    struct ModelStat: Equatable, Sendable {
+        var model: String
+        var tool: Tool
+        var tokens: Int
+        var requests: Int
+        var tokensPerSecond: Double?
+    }
+
     var requests = 0
     var totalTokens = 0
     var inputTokens = 0
@@ -105,6 +120,7 @@ struct StatsSummary: Equatable, Sendable {
     var medianFirstTokenMs: Int?
     var firstTokenSampleCount = 0
     var cacheHitRate: Double?
+    var topModels: [ModelStat] = []
 
     static func aggregate(_ records: [RequestRecord]) -> StatsSummary {
         var summary = StatsSummary()
@@ -113,6 +129,15 @@ struct StatsSummary: Equatable, Sendable {
         var ttfts: [Int] = []
         ttfts.reserveCapacity(records.count)
 
+        struct ModelAcc {
+            var tool: Tool
+            var tokens = 0
+            var requests = 0
+            var speedOut = 0
+            var speedMs = 0
+        }
+        var byModel: [String: ModelAcc] = [:]
+
         for r in records {
             summary.requests += 1
             summary.inputTokens += r.inputTokens
@@ -120,13 +145,25 @@ struct StatsSummary: Equatable, Sendable {
             summary.cacheReadTokens += r.cacheReadTokens
             summary.cacheWriteTokens += r.cacheWriteTokens
             summary.totalTokens += r.totalTokens
-            if let sample = r.speedSample {
+
+            let sample = r.speedSample
+            if let sample {
                 speedOutput += sample.output
                 speedMs += sample.durationMs
                 summary.speedSampleCount += 1
             }
             if let ttft = r.firstTokenMs, ttft > 0 {
                 ttfts.append(ttft)
+            }
+            if let model = r.model {
+                var acc = byModel[model] ?? ModelAcc(tool: r.tool)
+                acc.tokens += r.totalTokens
+                acc.requests += 1
+                if let sample {
+                    acc.speedOut += sample.output
+                    acc.speedMs += sample.durationMs
+                }
+                byModel[model] = acc
             }
         }
 
@@ -143,7 +180,51 @@ struct StatsSummary: Equatable, Sendable {
             summary.medianFirstTokenMs = ttfts.count % 2 == 1 ? ttfts[mid] : (ttfts[mid - 1] + ttfts[mid]) / 2
             summary.firstTokenSampleCount = ttfts.count
         }
+        summary.topModels = byModel.map { model, acc in
+            let tps = (acc.speedOut > 0 && acc.speedMs > 0) ? Double(acc.speedOut) / (Double(acc.speedMs) / 1000) : nil
+            return ModelStat(model: model, tool: acc.tool, tokens: acc.tokens, requests: acc.requests, tokensPerSecond: tps)
+        }
+        .sorted { a, b in a.tokens != b.tokens ? a.tokens > b.tokens : a.requests > b.requests }
         return summary
+    }
+
+    /// 构造趋势柱状图分桶：「今天」按 24 小时，「7 天 / 14 天」按自然日
+    static func buckets(_ records: [RequestRecord], range: StatsRange, now: Date, calendar: Calendar = .current) -> [Bucket] {
+        if range == .today {
+            let startOfDay = calendar.startOfDay(for: now)
+            let currentHour = calendar.component(.hour, from: now)
+            var result = (0..<24).map { hour in
+                Bucket(label: String(format: "%02d:00", hour), tokens: 0, requests: 0, isCurrent: hour == currentHour)
+            }
+            for r in records where r.timestamp >= startOfDay {
+                let hour = calendar.component(.hour, from: r.timestamp)
+                if result.indices.contains(hour) {
+                    result[hour].tokens += r.totalTokens
+                    result[hour].requests += 1
+                }
+            }
+            return result
+        }
+        let days = range.rawValue
+        let today = calendar.startOfDay(for: now)
+        var result: [Bucket] = []
+        result.reserveCapacity(days)
+        for offset in stride(from: days - 1, through: 0, by: -1) {
+            let day = calendar.date(byAdding: .day, value: -offset, to: today) ?? today
+            let m = calendar.component(.month, from: day)
+            let d = calendar.component(.day, from: day)
+            result.append(Bucket(label: String(format: "%02d-%02d", m, d), tokens: 0, requests: 0, isCurrent: offset == 0))
+        }
+        for r in records {
+            let day = calendar.startOfDay(for: r.timestamp)
+            guard let ago = calendar.dateComponents([.day], from: day, to: today).day,
+                  (0..<days).contains(ago)
+            else { continue }
+            let idx = days - 1 - ago
+            result[idx].tokens += r.totalTokens
+            result[idx].requests += 1
+        }
+        return result
     }
 }
 

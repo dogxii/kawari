@@ -1665,5 +1665,13 @@ struct StatsTests {
         #expect(Format.speed(summary.tokensPerSecond) == "50 tok/s")
         #expect(Format.durationMs(summary.medianFirstTokenMs) == "1.0s")
         #expect(Format.hitRate(summary.cacheHitRate) == "87.8%")
+        #expect(summary.topModels.count == 1)
+        #expect(summary.topModels[0].tokens == summary.totalTokens)
+
+        let hourly = StatsSummary.buckets(records, range: .today, now: t)
+        #expect(hourly.count == 24)
+        #expect(hourly.reduce(0) { $0 + $1.tokens } == summary.totalTokens)
+        let weekly = StatsSummary.buckets(records, range: .sevenDays, now: t)
+        #expect(weekly.count == 7 && weekly.last?.isCurrent == true && weekly.last?.tokens == summary.totalTokens)
     }
 }

@@ -441,18 +441,33 @@ private final class ToolButton: NSView {
             NSColor.labelColor.withAlphaComponent(pressed ? 0.14 : 0.08).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
         }
+        ToolIcon.draw(tool, in: bounds.insetBy(dx: 5, dy: 5))
+    }
+}
+
+/// Claude / Codex / Antigravity 官方 24×24 矢量标志与品牌色（面板与统计窗口共用）
+@MainActor
+enum ToolIcon {
+    static func color(for tool: Tool) -> NSColor {
+        switch tool {
+        case .claude: NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1)  // #D97757
+        case .codex: .labelColor
+        case .agy: NSColor(srgbRed: 0.259, green: 0.522, blue: 0.957, alpha: 1)     // #4285F4
+        }
+    }
+
+    static func draw(_ tool: Tool, in rect: CGRect, tint: NSColor? = nil) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let iconRect = bounds.insetBy(dx: 5, dy: 5)
-        let (path, color): (CGPath, NSColor) = switch tool {
-        case .claude: (Self.claudePath, NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1))  // #D97757
-        case .codex: (Self.codexPath, .labelColor)
-        case .agy: (Self.agyPath, NSColor(srgbRed: 0.259, green: 0.522, blue: 0.957, alpha: 1))  // #4285F4
+        let path: CGPath = switch tool {
+        case .claude: claudePath
+        case .codex: codexPath
+        case .agy: agyPath
         }
         ctx.saveGState()
-        ctx.translateBy(x: iconRect.minX, y: iconRect.minY)
-        ctx.scaleBy(x: iconRect.width / 24, y: iconRect.height / 24)
+        ctx.translateBy(x: rect.minX, y: rect.minY)
+        ctx.scaleBy(x: rect.width / 24, y: rect.height / 24)
         ctx.addPath(path)
-        ctx.setFillColor(color.cgColor)
+        ctx.setFillColor((tint ?? color(for: tool)).cgColor)
         ctx.fillPath()
         ctx.restoreGState()
     }
