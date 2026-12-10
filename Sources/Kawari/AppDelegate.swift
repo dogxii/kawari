@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     /// 面板在第一次打开时才创建
     private var panel: PanelView?
     private var popover: NSPopover?
+    private var statsWindow: StatsWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -77,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         panel.quotaDisplay = QuotaDisplay.current
         panel.updateAvailable = updater.available != nil
         panel.onResize = { [weak popover] in popover?.contentSize = $0 }
+        panel.onOpenStats = { [unowned self] in openStats() }
         popover.contentViewController = NSViewController()
         popover.contentViewController?.view = panel
         self.panel = panel
@@ -86,6 +88,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     func popoverDidClose(_ notification: Notification) {
         panel?.hide()
+    }
+
+    private func openStats() {
+        popover?.performClose(nil)
+        if statsWindow == nil {
+            statsWindow = StatsWindowController(paths: kawari.paths)
+        }
+        statsWindow?.present(tool: kawari.tool)
     }
 
     // MARK: 菜单栏图标
@@ -189,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if kawari.tool != .claude, kawari.active.signedIn {
             menu.addItem(Item(String(localized: "刷新额度")) { [unowned self] in kawari.forceRefreshQuota() })
         }
+        menu.addItem(Item(String(localized: "用量与请求统计…")) { [unowned self] in openStats() })
         menu.addItem(.separator())
         menu.addItem(Item(String(localized: "接入 Claude Code"), on: kawari.integrated) { [unowned self] in
             let enable = !kawari.integrated

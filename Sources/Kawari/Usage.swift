@@ -1,12 +1,16 @@
 import Foundation
 
 /// 兼容带小数秒与不带小数秒的 ISO8601 时间解析（Date.ISO8601FormatStyle 为值类型，天然线程安全）
-private enum ISO8601 {
+enum ISO8601 {
     static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     static let plain = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
 
     static func parse(_ text: String) -> Date? {
         (try? fractional.parse(text)) ?? (try? plain.parse(text))
+    }
+
+    static func parseMillis(_ text: String) -> Int64? {
+        parse(text).map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
     }
 }
 
@@ -445,5 +449,30 @@ enum Format {
         let hours = minutes / 60
         if hours < 24 { return minutes % 60 == 0 ? "\(hours)h" : "\(hours)h \(minutes % 60)m" }
         return hours % 24 == 0 ? "\(hours / 24)d" : "\(hours / 24)d \(hours % 24)h"
+    }
+
+    /// 输出速度（tok/s）：≥ 1 取整，否则保留 1 位小数
+    static func speed(_ tps: Double?) -> String {
+        guard let tps, tps.isFinite, tps > 0 else { return "—" }
+        return tps >= 1 ? "\(Int(tps.rounded())) tok/s" : String(format: "%.1f tok/s", tps)
+    }
+
+    /// 耗时 / 首字时间（ms → 秒或毫秒）
+    static func durationMs(_ ms: Int?) -> String {
+        guard let ms, ms > 0 else { return "—" }
+        if ms < 1000 { return "\(ms)ms" }
+        let seconds = Double(ms) / 1000
+        if seconds < 60 { return String(format: "%.1fs", seconds) }
+        let minutes = Int(seconds) / 60
+        let rem = Int(seconds) % 60
+        return rem == 0 ? "\(minutes)m" : "\(minutes)m \(rem)s"
+    }
+
+    /// 缓存命中率（0–1 → 百分比）
+    static func hitRate(_ rate: Double?) -> String {
+        guard let rate, rate.isFinite else { return "—" }
+        let pct = min(max(rate * 100, 0), 100)
+        if pct >= 99.95 { return "100%" }
+        return String(format: "%.1f%%", pct)
     }
 }

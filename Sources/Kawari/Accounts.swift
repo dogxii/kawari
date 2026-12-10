@@ -19,6 +19,15 @@ struct Paths: Sendable {
     var codexAccounts: URL { home.appending(path: ".codex-accounts") }
     /// AGY（Antigravity）本地目录与非敏感账号元信息（凭证快照存在 Application Support/kawari/agy）
     var agyHome: URL { home.appending(path: ".gemini/antigravity-cli") }
+    /// AGY 会话目录（CLI 优先，兼容桌面端 / IDE / ACP）
+    var agyBrains: [URL] {
+        [
+            home.appending(path: ".gemini/antigravity-cli/brain"),
+            home.appending(path: ".gemini/antigravity/brain"),
+            home.appending(path: ".gemini/antigravity-ide/brain"),
+            home.appending(path: ".gemini/antigravity-acp/brain"),
+        ]
+    }
     var agyAccounts: URL { support.appending(path: "agy") }
     /// 终端与 status line 也要读写，所以放在点目录而不是 Application Support
     var support: URL { home.appending(path: ".config/kawari") }
