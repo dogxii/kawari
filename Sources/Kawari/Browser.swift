@@ -26,17 +26,30 @@ enum BrowserData {
     }
 
     /// 所有留有数据目录的账号编号。这些编号不能给新账号：旧浏览器可能还开着，同一路径不能有两个主人
-    static func keys(_ paths: Paths) -> Set<String> {
-        Set(entries(paths).map(\.lastPathComponent))
+    static func keys(_ paths: Paths, for tool: Tool = .claude) -> Set<String> {
+        Set(entries(paths).compactMap { data in
+            let parsed = Tool.parseScopedKey(data.lastPathComponent)
+            return parsed.tool == tool ? parsed.key : nil
+        })
     }
 
-    /// 账号已经不在、浏览器也已退出的数据目录。keeping 是还没移除完的账号
+    /// 账号已经不在、浏览器也已退出的数据目录。keeping 是还没移除完的账号（带工具前缀或 Claude 原 key）
     static func orphans(_ paths: Paths, keeping: Set<String>) -> [URL] {
         entries(paths).filter { data in
             let key = data.lastPathComponent
-            return key != Account.primaryKey && !keeping.contains(key)
-                && !FileManager.default.fileExists(atPath: paths.accounts.appending(path: key).path)
-                && !inUse(data)
+            guard !keeping.contains(key), !inUse(data) else { return false }
+            return !isLive(key, paths: paths)
+        }
+    }
+
+    private static func isLive(_ scopedKey: String, paths: Paths) -> Bool {
+        let (tool, key) = Tool.parseScopedKey(scopedKey)
+        if key == Account.primaryKey { return true }
+        let fm = FileManager.default
+        switch tool {
+        case .claude: return fm.fileExists(atPath: paths.accounts.appending(path: key).path)
+        case .codex: return fm.fileExists(atPath: paths.codexAccounts.appending(path: key).path)
+        case .agy: return fm.fileExists(atPath: AgyVault.metaURL(key, in: paths).path)
         }
     }
 
@@ -59,7 +72,7 @@ enum BrowserData {
     static func inUse(_ data: URL) -> Bool {
         let lock = data.appending(path: "SingletonLock")
         guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lock.path) else { return false }
-        guard let last = target.split(separator: "-").last, let pid = pid_t(last) else { return true }
+        guard let last = target.split(separator: "-").last, let pid = pid_t(last), pid > 0 else { return true }
         return kill(pid, 0) == 0 || errno == EPERM
     }
 
@@ -77,18 +90,54 @@ enum BrowserData {
 
 /// 在终端里运行的登录脚本
 enum LoginScript {
+    /// npm/fnm/nvm 安装的工具多以 `#!/usr/bin/env node` 开头，非交互式登录 shell 不读 ~/.zshrc，需要把同目录放进 PATH
+    private static func pathLine(for binary: String) -> String? {
+        guard binary.contains("/") else { return nil }
+        let dir = URL(filePath: binary).deletingLastPathComponent().path
+        return "export PATH=\(dir.shellQuoted):\"$PATH\""
+    }
+
     /// - email: 重新登录时账号原来的邮箱。预填到登录页，登录后核对；它只是提示，不保证登录的就是这个账号
     /// - opener: 给 BROWSER 用的脚本；nil 表示用系统默认浏览器，不碰 BROWSER
     static func render(claude: String, dir: URL?, email: String?, opener: URL?) -> String {
-        let claude = claude.shellQuoted
+        let quoted = claude.shellQuoted
         let done = "printf '\\n%s\\n' \(String(localized: "登录完成，可以关闭这个窗口。").shellQuoted)"
         let lines = [
             "#!/bin/zsh -l",
             "# kawari：登录 Claude 账号",
             "clear",
+            pathLine(for: claude),
             dir.map { "export CLAUDE_CONFIG_DIR=\($0.path.shellQuoted)" } ?? "unset CLAUDE_CONFIG_DIR",
             opener.map { "export BROWSER=\($0.path.shellQuoted)" },
-            email.map { checkedLogin(claude: claude, email: $0, done: done) } ?? "\(claude) auth login && \(done)",
+            email.map { checkedLogin(claude: quoted, email: $0, done: done) } ?? "\(quoted) auth login && \(done)",
+        ]
+        return lines.compactMap { $0 }.joined(separator: "\n") + "\n"
+    }
+
+    static func renderCodex(codex: String, dir: URL?, opener: URL?) -> String {
+        let quoted = codex.shellQuoted
+        let done = "printf '\\n%s\\n' \(String(localized: "登录完成，可以关闭这个窗口。").shellQuoted)"
+        let lines = [
+            "#!/bin/zsh -l",
+            "# kawari：登录 Codex 账号",
+            "clear",
+            pathLine(for: codex),
+            dir.map { "export CODEX_HOME=\($0.path.shellQuoted)" } ?? "unset CODEX_HOME",
+            opener.map { "export BROWSER=\($0.path.shellQuoted)" },
+            "\(quoted) login && \(done)",
+        ]
+        return lines.compactMap { $0 }.joined(separator: "\n") + "\n"
+    }
+
+    static func renderAgy(agy: String, opener: URL?) -> String {
+        let quoted = agy.shellQuoted
+        let lines = [
+            "#!/bin/zsh -l",
+            "# kawari：登录 Antigravity 账号",
+            "clear",
+            pathLine(for: agy),
+            opener.map { "export BROWSER=\($0.path.shellQuoted)" },
+            "\(quoted)",
         ]
         return lines.compactMap { $0 }.joined(separator: "\n") + "\n"
     }

@@ -46,19 +46,64 @@ final class Sandbox {
     }
 }
 
+/// 内存钥匙串替身：测试中完全隔离，绝不读写系统钥匙串
+final class MemoryKeychain: KeychainStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+    private var _reads = 0
+    private var _writes = 0
+    var readCount: Int { lock.withLock { _reads } }
+    var writeCount: Int { lock.withLock { _writes } }
+
+    private func id(_ service: String, _ account: String) -> String { "\(service)::\(account)" }
+
+    func read(service: String, account: String) -> Data? {
+        lock.withLock {
+            _reads += 1
+            return storage[id(service, account)]
+        }
+    }
+
+    func write(_ data: Data, service: String, account: String) -> Bool {
+        lock.withLock {
+            storage[id(service, account)] = data
+            _writes += 1
+        }
+        return true
+    }
+
+    func delete(service: String, account: String) -> Bool {
+        lock.withLock { _ = storage.removeValue(forKey: id(service, account)) }
+        return true
+    }
+}
+
 @MainActor
 final class RecordingEffects: Effects {
     var environment: [String?] = []
+    var envWrites: [(variable: String, value: String?)] = []
     var opened: [URL] = []
     var removed: [URL] = []
     /// 模拟退出登录失败（比如找不到 claude）
     var logoutFails = false
     var loginBrowser: String?
+    var agyUsageData: Data?
+    var agyUsageFetches = 0
+    let memoryKeychain = MemoryKeychain()
+    var keychain: KeychainStore { memoryKeychain }
     /// 模拟后台移除还没结束：回调留到测试手动调用
     var holdRemoval = false
     var heldRemoval: (@MainActor @Sendable (Bool) -> Void)?
 
-    func setEnvironment(_ dir: String?) { environment.append(dir) }
+    func fetchAgyUsage(_ done: @escaping @MainActor @Sendable (Data?) -> Void) {
+        agyUsageFetches += 1
+        done(agyUsageData)
+    }
+
+    func setEnvironment(_ dir: String?, variable: String) {
+        envWrites.append((variable, dir))
+        if variable == "CLAUDE_CONFIG_DIR" { environment.append(dir) }
+    }
     func open(_ script: URL) { opened.append(script) }
     /// 模拟后台删除排着队：先记下，由测试决定何时执行
     var holdDiscard = false
@@ -246,6 +291,63 @@ struct AccountTests {
         #expect((config?["mcpServers"] as? [String: Any])?["a"] != nil)
         #expect((config?["oauthAccount"] as? [String: Any])?["emailAddress"] as? String == "me@work.com")
     }
+
+    @Test func syncMCPSkipsWhenFileChangedConcurrently() throws {
+        let config = box.home.appending(path: ".claude-accounts/2/.claude.json")
+        box.write(#"{"oauthAccount":{"emailAddress":"me@work.com"},"mcpServers":{}}"#, ".claude-accounts/2/.claude.json")
+        let before = try #require(FileStamp.of(config))
+        let loaded = try #require(JSONFile.read(config))
+        // 模拟 Claude Code 在同步前原子重写了该文件
+        try Data(#"{"oauthAccount":{"emailAddress":"me@work.com"},"mcpServers":{"fresh":{"command":"z"}}}"#.utf8)
+            .write(to: config, options: .atomic)
+        Sharing.syncMCP(["a": ["command": "x"]], to: config, loaded: (loaded, before))
+        let after = try #require(JSONFile.read(config)?["mcpServers"] as? [String: Any])
+        #expect(after["fresh"] != nil && after["a"] == nil)
+    }
+
+    @Test func failedLogoutOfActiveAccountKeepsActiveSelection() {
+        box.signIn(".claude.json", "me@home.com")
+        box.signIn(".claude-accounts/2/.claude.json", "me@work.com")
+        effects.logoutFails = true
+        let kawari = Kawari(paths: box.paths, effects: effects)
+        kawari.activate(kawari.accounts[1])
+        #expect(kawari.activeKey == "2")
+        var result: Bool?
+        kawari.remove(kawari.accounts[1]) { result = $0 }
+        #expect(result == false)
+        #expect(kawari.activeKey == "2")
+        #expect(box.read(".config/kawari/current") == kawari.accounts[1].dir!.path)
+    }
+
+    @Test func readOnlyModeHasNoSideEffects() throws {
+        box.signIn(".claude.json", "me@home.com")
+        box.write(#"{"oauthAccount":{"emailAddress":"me@work.com"},"mcpServers":{}}"#, ".claude-accounts/2/.claude.json")
+        box.write("#!/bin/sh\nold\n", ".config/kawari/statusline.sh")
+        let orphan = box.paths.browserData("com.google.Chrome", "9")
+        try FileManager.default.createDirectory(at: orphan, withIntermediateDirectories: true)
+
+        let kawari = Kawari(paths: box.paths, effects: effects, maintain: false)
+        #expect(kawari.accounts.count == 2)
+        #expect(box.read(".config/kawari/statusline.sh") == "#!/bin/sh\nold\n")
+        #expect((JSONFile.read(box.home.appending(path: ".claude-accounts/2/.claude.json"))?["mcpServers"] as? [String: Any])?.isEmpty == true)
+        #expect(FileManager.default.fileExists(atPath: orphan.path))
+    }
+
+    @Test func reloadIfCurrentChangedIgnoresSelfWrites() {
+        box.signIn(".claude.json", "me@home.com")
+        box.signIn(".claude-accounts/2/.claude.json", "me@work.com")
+        let kawari = Kawari(paths: box.paths, effects: effects)
+        kawari.activate(kawari.accounts[1])
+        var changes = 0
+        kawari.onChange = { changes += 1 }
+        // 自己写入的 current 不应再触发一次全量重载
+        kawari.reloadIfCurrentChanged()
+        #expect(changes == 0)
+        // 外部改写 current 后应立即重载
+        try! Data().write(to: box.paths.current, options: .atomic)
+        kawari.reloadIfCurrentChanged()
+        #expect(changes == 1 && kawari.activeKey == "default")
+    }
 }
 
 // MARK: - 命令行
@@ -318,6 +420,19 @@ struct CLITests {
         #expect(run("use", kawari: kawari).code == 64)
         #expect(run("nope", kawari: kawari).code == 64)
         #expect(run("status", kawari: kawari).out == ["A 62%"])
+    }
+
+    @Test func quickStatusWorksWithoutParsingConfigs() {
+        box.write("{ broken", ".claude.json")
+        box.write("{ broken", ".claude-accounts/2/.claude.json")
+        let now = Date(timeIntervalSince1970: 1_900_000_000)
+        let reset = Int(now.timeIntervalSince1970) + 3600
+        box.write(#"{"rate_limits":{"five_hour":{"used_percentage":42,"resets_at":\#(reset)}}}"#,
+                  ".config/kawari/usage/2.json")
+        #expect(CLI.quickStatus(paths: box.paths, clock: { now }) == "A")
+        box.write(box.home.appending(path: ".claude-accounts/2").path, ".config/kawari/current")
+        #expect(CLI.quickStatus(paths: box.paths, clock: { now }) == "B 42%")
+        #expect(CLI.quickStatus(paths: box.paths, clock: { now + 3601 }) == "B 0%")
     }
 }
 
@@ -462,6 +577,33 @@ struct IntegrationTests {
         #expect(box.sh(zsh) == "[/tmp/acct 2]\n")
         box.write("", ".config/kawari/current")
         #expect(box.sh(zsh, env: ["CLAUDE_CONFIG_DIR": "/old"]) == "[unset]\n")
+
+        // 重复 source ~/.zshrc 不应把 _kawari 重复塞进 preexec_functions
+        let count = box.sh(#"/bin/zsh -fc 'source ~/.zshrc; source ~/.zshrc; print -r -- ${#${(M)preexec_functions:#_kawari}}'"#)
+        #expect(count == "1\n")
+    }
+
+    @Test func hookIgnoresNullRateLimitsAndNonManagedDirs() throws {
+        try Hook.install(box.paths)
+        box.write(#"printf 'ok'"#, ".config/kawari/statusline-original.sh")
+        let valid = #"{"rate_limits":{"five_hour":{"used_percentage":42,"resets_at":1900000000}}}"#
+        let hook = box.paths.hook.path
+
+        box.sh(hook.shellQuoted, input: valid, env: ["CLAUDE_CONFIG_DIR": box.home.path + "/.claude//"])
+        #expect(box.read(".config/kawari/usage/default.json") == valid)
+
+        // rate_limits 为 null 时不能覆盖之前记下的有效额度
+        #expect(box.sh(hook.shellQuoted, input: #"{"rate_limits":null}"#) == "ok")
+        #expect(box.read(".config/kawari/usage/default.json") == valid)
+
+        // 非 kawari 管理的目录：照常转发，但不写入 usage
+        #expect(box.sh(hook.shellQuoted, input: valid, env: ["CLAUDE_CONFIG_DIR": "/tmp/other/2"]) == "ok")
+        #expect(box.read(".config/kawari/usage/2.json") == nil)
+    }
+
+    @Test func brokenZshMarkersAreNotReportedAsInstalled() throws {
+        box.write("\(Zsh.begin)\n_kawari\n", ".zshrc")
+        #expect(!Zsh.installed(box.paths))
     }
 }
 
@@ -479,7 +621,12 @@ struct UsageTests {
     @Test func formats() {
         #expect(Format.tokens(999) == "999")
         #expect(Format.tokens(1234) == "1.2K")
+        #expect(Format.tokens(9949) == "9.9K")
+        #expect(Format.tokens(9950) == "10K")
+        #expect(Format.tokens(999_499) == "999K")
+        #expect(Format.tokens(999_500) == "1.0M")
         #expect(Format.tokens(12_345_678) == "12M")
+        #expect(Format.tokens(999_500_000) == "1.0B")
         #expect(Format.tokens(2_100_000_000) == "2.1B")
         let now = Date(timeIntervalSince1970: 0)
         #expect(Format.until(now + 45 * 60, now: now) == "45m")
@@ -538,6 +685,26 @@ struct UsageTests {
         try touch(".claude/projects/p/s1.jsonl")
         totals = ledger.totals(now: now)
         #expect(totals.today == 129)
+    }
+
+    @Test func ledgerUpdatesStreamingTokensAndHandlesNoFractionTimestamps() throws {
+        let box = Sandbox()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let now = Date(timeIntervalSince1970: 1_800_000_000)  // 2027-01-15 08:00 UTC
+        let lines = [
+            // 首块已有 input_tokens，但 output_tokens 还是初始值
+            #"{"type":"assistant","timestamp":"2027-01-15T07:00:00Z","message":{"id":"m1","usage":{"input_tokens":100,"output_tokens":2}}}"#,
+            // 后续同 id 块带最终 output_tokens
+            #"{"type":"assistant","timestamp":"2027-01-15T07:00:01Z","message":{"id":"m1","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+            // 重复写一次不会重复计
+            #"{"type":"assistant","timestamp":"2027-01-15T07:00:01Z","message":{"id":"m1","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+        ]
+        let file = box.home.appending(path: ".claude/projects/p/s1.jsonl")
+        box.write(lines.joined(separator: "\n") + "\n", ".claude/projects/p/s1.jsonl")
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+        let ledger = Ledger(root: box.paths.projects, calendar: calendar)
+        #expect(ledger.totals(now: now).today == 150)
     }
 }
 
@@ -880,5 +1047,469 @@ struct PanelTests {
         let button = try #require(panel.subviews.first { $0.frame.height == 40 }?.subviews.first { $0.toolTip != nil })
         button.updateTrackingAreas()
         #expect(button.trackingAreas.contains { $0.owner !== button })
+    }
+
+    @Test func modifierKeyDoesNotSwitchAccount() {
+        box.signIn(".claude.json", "me@home.com", type: "claude_pro")
+        box.signIn(".claude-accounts/2/.claude.json", "me@work.com", type: "claude_pro")
+        _ = NSApplication.shared
+        let kawari = Kawari(paths: box.paths, effects: effects, clock: { [now] in now })
+        let panel = PanelView(kawari: kawari, menu: NSMenu()) { _ in NSMenu() }
+        panel.sync()
+        let cmdB = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+                                    windowNumber: 0, context: nil, characters: "b", charactersIgnoringModifiers: "b",
+                                    isARepeat: false, keyCode: 11)!
+        panel.keyDown(with: cmdB)
+        #expect(kawari.activeKey == "default")
+        let plainB = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                      windowNumber: 0, context: nil, characters: "b", charactersIgnoringModifiers: "b",
+                                      isARepeat: false, keyCode: 11)!
+        panel.keyDown(with: plainB)
+        #expect(kawari.activeKey == "2")
+    }
+
+    @Test func topRightToolButtonCyclesClaudeCodexAgy() throws {
+        box.signIn(".claude.json", "me@home.com", type: "claude_pro")
+        let (window, panel) = panel()
+        defer { panel.hide(); window.close() }
+        panel.layoutSubtreeIfNeeded()
+        // Summary 里的右上角工具按钮是 26×26 子视图
+        let toolButton = try #require(panel.subviews.flatMap(\.subviews).first { $0.frame.size == CGSize(width: 26, height: 26) })
+        let click = {
+            panel.layoutSubtreeIfNeeded()
+            let point = toolButton.convert(CGPoint(x: 13, y: 13), to: nil)
+            let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
+                                          windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [], timestamp: 0,
+                                        windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!
+            toolButton.mouseDown(with: down)
+            toolButton.mouseUp(with: up)
+        }
+        #expect(toolButton.accessibilityLabel() == "Claude Code")
+        click()
+        #expect(toolButton.accessibilityLabel() == "Codex")
+        click()
+        #expect(toolButton.accessibilityLabel() == "Antigravity")
+        click()
+        #expect(toolButton.accessibilityLabel() == "Claude Code")
+    }
+}
+
+// MARK: - Codex 与 AGY 多工具支持
+
+@MainActor
+struct MultiToolTests {
+    let box = Sandbox()
+    let effects = RecordingEffects()
+
+    private func makeJWT(email: String, plan: String? = nil) -> String {
+        var payload: [String: Any] = ["email": email]
+        if let plan { payload["https://api.openai.com/auth"] = ["chatgpt_plan_type": plan] }
+        let header = Data(#"{"alg":"RS256"}"#.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let body = (try! JSONSerialization.data(withJSONObject: payload)).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        return "\(header).\(body).sig"
+    }
+
+    private func writeCodexAuth(_ path: String, email: String, plan: String = "plus") {
+        let jwt = makeJWT(email: email, plan: plan)
+        box.write(#"{"auth_mode":"chatgpt","tokens":{"id_token":"\#(jwt)","account_id":"acct-1"}}"#, path)
+    }
+
+    @Test func codexAddSwitchRemoveAndSharesSessions() throws {
+        writeCodexAuth(".codex/auth.json", email: "personal@openai.test", plan: "plus")
+        box.write("model = \"o3\"\n", ".codex/config.toml")
+        let kawari = Kawari(paths: box.paths, effects: effects, tool: .codex)
+        #expect(kawari.accounts.count == 1)
+        #expect(kawari.active.email == "personal@openai.test")
+        #expect(kawari.active.plan == "Plus")
+
+        try kawari.addAccount()
+        #expect(kawari.accounts.map(\.key) == ["default", "2"])
+        let dir2 = box.home.appending(path: ".codex-accounts/2")
+        let fm = FileManager.default
+        #expect((try? fm.destinationOfSymbolicLink(atPath: dir2.appending(path: "config.toml").path)) != nil)
+        #expect((try? fm.destinationOfSymbolicLink(atPath: dir2.appending(path: "sessions").path)) != nil)
+        #expect(!fm.fileExists(atPath: dir2.appending(path: "auth.json").path))
+        let script = try #require(box.read(".config/kawari/login-codex-2.command"))
+        #expect(script.contains("export CODEX_HOME='") && script.contains("codex' login") || script.contains("codex login"))
+
+        // 模拟账号 2 登录完成并切换过去
+        writeCodexAuth(".codex-accounts/2/auth.json", email: "work@openai.test", plan: "pro")
+        kawari.reload()
+        let second = kawari.accounts[1]
+        kawari.activate(second)
+        #expect(kawari.activeKey == "2")
+        #expect(kawari.active.plan == "Pro")
+        #expect(box.read(".config/kawari/current-codex") == second.dir!.path)
+        #expect(effects.envWrites.last?.variable == "CODEX_HOME")
+        #expect(effects.envWrites.last?.value == second.dir!.path)
+
+        // 移除账号 2 会切回主账号并清理 CODEX_HOME
+        kawari.remove(kawari.accounts[1])
+        #expect(kawari.activeKey == "default")
+        #expect(box.read(".config/kawari/current-codex") == "")
+        #expect(effects.envWrites.last?.variable == "CODEX_HOME")
+        #expect(effects.envWrites.last?.value == nil)
+    }
+
+    @Test func codexLedgerReadsTokensAndRateLimits() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let now = Date(timeIntervalSince1970: 1_800_000_000)  // 2027-01-15 08:00 UTC
+        let lines = [
+            #"{"timestamp":"2027-01-15T07:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1200}},"rate_limits":{"primary":{"used_percent":35.0,"resets_at":1800010000},"secondary":{"used_percent":12.0,"resets_at":1800500000}}}}"#,
+            #"{"timestamp":"2027-01-15T07:05:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":2000}},"rate_limits":{"primary":{"used_percent":48.0,"resets_at":1800010000},"secondary":{"used_percent":15.0,"resets_at":1800500000}}}}"#,
+        ]
+        let file = box.home.appending(path: ".codex/sessions/2027/01/15/rollout-1.jsonl")
+        box.write(lines.joined(separator: "\n") + "\n", ".codex/sessions/2027/01/15/rollout-1.jsonl")
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+
+        let ledger = CodexLedger(root: box.paths.codexSessions, calendar: calendar)
+        let snap = ledger.snapshot(now: now)
+        #expect(snap.totals.today == 2000)  // 累计值取差，不是 1200 + 2000
+        #expect(snap.latestLimits?.fiveHour?.used == 48)
+        #expect(snap.latestLimits?.sevenDay?.used == 15)
+    }
+
+    @Test func agyKeychainSnapshotSwitchingAndRemoval() throws {
+        let credA = Data(#"{"email":"alpha@gmail.com","access_token":"tok-a"}"#.utf8)
+        let credB = Data(#"{"email":"beta@gmail.com","access_token":"tok-b"}"#.utf8)
+        #expect(AgyVault.writeLive(credA, to: effects.memoryKeychain))
+
+        let kawari = Kawari(paths: box.paths, effects: effects, tool: .agy)
+        #expect(kawari.accounts.count == 1)
+        #expect(kawari.active.email == "alpha@gmail.com")
+        #expect(AgyVault.readBackup("default", in: box.paths) == credA)
+        // 验证本地快照目录 0700、文件 0600 权限
+        let dirMode = (try? FileManager.default.attributesOfItem(atPath: box.paths.agyVault.path))?[.posixPermissions] as? Int
+        let fileMode = (try? FileManager.default.attributesOfItem(atPath: AgyVault.backupURL("default", in: box.paths).path))?[.posixPermissions] as? Int
+        #expect(dirMode == 0o700 && fileMode == 0o600)
+
+        // 预设账号 2 的本地快照，模拟已完成一次新增登录
+        #expect(AgyVault.writeBackup(credB, for: "2", in: box.paths))
+        try AgyVault.writeMeta(AgyVault.SlotMeta(key: "2", email: "beta@gmail.com"), in: box.paths)
+        kawari.reload()
+        #expect(kawari.accounts.map(\.email) == ["alpha@gmail.com", "beta@gmail.com"])
+
+        // 模拟账号 A 在使用中刷新了 token
+        let credARefreshed = Data(#"{"email":"alpha@gmail.com","access_token":"tok-a-v2"}"#.utf8)
+        #expect(AgyVault.writeLive(credARefreshed, to: effects.memoryKeychain))
+
+        // 切到 B：先保存 A 刷新后的 token，再把 B 写入活跃钥匙串
+        kawari.activate(kawari.accounts[1])
+        #expect(kawari.activeKey == "2")
+        #expect(AgyVault.readBackup("default", in: box.paths) == credARefreshed)
+        #expect(AgyVault.readLive(from: effects.memoryKeychain)?.data == credB)
+        #expect(box.read(".config/kawari/current-agy") == "2")
+
+        // 移除当前活跃的 B：自动恢复 A 到活跃钥匙串并删除 B 的本地快照
+        kawari.remove(kawari.accounts[1])
+        #expect(kawari.activeKey == "default")
+        #expect(AgyVault.readLive(from: effects.memoryKeychain)?.data == credARefreshed)
+        #expect(AgyVault.readBackup("2", in: box.paths) == nil)
+        #expect(kawari.accounts.count == 1)
+    }
+
+    @Test func agyUsageJsonParsesIntoLimits() throws {
+        // 真实 agy usage --json 结构：包含 Gemini 分组与 3p 分组、window=5h/weekly 与 disabled
+        let real = Data(#"{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.46,"reset_time":"2027-01-20T00:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.66,"reset_time":"2027-01-15T12:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2027-01-19T00:00:00Z"},{"id":"3p-5h","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}"#.utf8)
+        let limits = try #require(Limits.parse(real))
+        #expect(Int((limits.fiveHour?.used ?? 0).rounded()) == 34)
+        #expect(Int((limits.sevenDay?.used ?? 0).rounded()) == 54)
+        #expect(Int((limits.extra?.used ?? 0).rounded()) == 100)
+        // 编码后再解析应完整保留三组额度
+        let roundTrip = try #require(limits.encode().flatMap(Limits.parse))
+        #expect(roundTrip == limits)
+    }
+
+    @Test func agyDecodesGoKeyringEmailAndFetchesUsageWithCooldown() throws {
+        let inner = Data(#"{"auth_method":"oauth","id_token_email":"real@gmail.com","token":{"access_token":"x"}}"#.utf8)
+        let encoded = Data(("go-keyring-base64:" + inner.base64EncodedString()).utf8)
+        #expect(AgyVault.writeLive(encoded, to: effects.memoryKeychain))
+        effects.agyUsageData = Data(#"{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2027-01-20T00:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.7,"reset_time":"2027-01-15T12:00:00Z"}]}]}}}"#.utf8)
+
+        var now = Date(timeIntervalSince1970: 1_900_000_000)
+        var refreshInterval: TimeInterval? = QuotaRefresh.twoMinutes.interval
+        let kawari = Kawari(paths: box.paths, effects: effects, clock: { now }, tool: .agy,
+                            agyRefreshInterval: { refreshInterval })
+        #expect(kawari.active.email == "real@gmail.com")
+        kawari.refreshTotals()
+        #expect(effects.agyUsageFetches == 1)
+        #expect(Int((kawari.limits["default"]?.fiveHour?.used ?? 0).rounded()) == 30)
+        #expect(Int((kawari.limits["default"]?.sevenDay?.used ?? 0).rounded()) == 50)
+        #expect(box.read(".config/kawari/usage/agy-default.json") != nil)
+
+        // 90 秒后仍在 2 分钟冷却期内：不再重复请求
+        now += 90
+        kawari.refreshTotals()
+        #expect(effects.agyUsageFetches == 1)
+
+        // 手动刷新绕过冷却
+        kawari.forceRefreshQuota()
+        #expect(effects.agyUsageFetches == 2)
+
+        // 切到较长间隔（15 分钟）：满 2 分钟但未满 15 分钟时不再自动刷新
+        refreshInterval = QuotaRefresh.fifteenMinutes.interval
+        now += 120
+        kawari.refreshTotals()
+        #expect(effects.agyUsageFetches == 2)
+
+        // 满 15 分钟后允许再次自动刷新
+        now += 780
+        kawari.refreshTotals()
+        #expect(effects.agyUsageFetches == 3)
+
+        // 切到「仅手动」模式后，自动刷新不再触发，但手动刷新仍可用
+        refreshInterval = QuotaRefresh.manual.interval
+        now += 3600
+        kawari.refreshTotals()
+        #expect(effects.agyUsageFetches == 3)
+        kawari.forceRefreshQuota()
+        #expect(effects.agyUsageFetches == 4)
+
+        // 按账号独立冷却：A → B → A 短时间内切回 A 不会重复请求 A
+        #expect(AgyVault.writeBackup(Data(#"{"email":"second@gmail.com"}"#.utf8), for: "2", in: box.paths))
+        try AgyVault.writeMeta(AgyVault.SlotMeta(key: "2", email: "second@gmail.com"), in: box.paths)
+        kawari.reload()
+        refreshInterval = QuotaRefresh.fiveMinutes.interval
+        kawari.activate(kawari.accounts[1])  // 切到 B：B 没拉过，触发一次
+        #expect(effects.agyUsageFetches == 5)
+        now += 30
+        kawari.activate(kawari.accounts[0])  // 切回 A：A 刚手动拉过 30 秒前，在 5 分钟冷却内不重复拉
+        #expect(effects.agyUsageFetches == 5)
+    }
+
+    @Test func cliSupportsCodexAndAgySubcommands() throws {
+        writeCodexAuth(".codex/auth.json", email: "a@codex.dev", plan: "plus")
+        writeCodexAuth(".codex-accounts/2/auth.json", email: "b@codex.dev", plan: "pro")
+        let codex = Kawari(paths: box.paths, effects: effects, tool: .codex)
+
+        var out: [String] = [], err: [String] = []
+        #expect(CLI.run(["codex", "use", "b"], codex, out: { out.append($0) }, err: { err.append($0) }) == 0)
+        #expect(codex.activeKey == "2")
+        #expect(CLI.quickStatus(paths: box.paths, tool: .codex) == "B")
+
+        var launched: [(URL?, [String])] = []
+        let runCode = CLI.run(["codex", "run", "a", "--", "exec", "hi"], codex, out: { _ in }, err: { _ in }) {
+            launched.append(($0, $1)); return EACCES
+        }
+        #expect(runCode == 126 && launched.count == 1 && launched[0].0 == nil && launched[0].1 == ["exec", "hi"])
+
+        // AGY CLI：支持 use / status / run（run 会先切钥匙串再启动 agy）
+        #expect(AgyVault.writeLive(Data(#"{"email":"one@agy.dev"}"#.utf8), to: effects.memoryKeychain))
+        #expect(AgyVault.writeBackup(Data(#"{"email":"two@agy.dev"}"#.utf8), for: "2", in: box.paths))
+        try AgyVault.writeMeta(AgyVault.SlotMeta(key: "2", email: "two@agy.dev"), in: box.paths)
+        let agy = Kawari(paths: box.paths, effects: effects, tool: .agy)
+        #expect(CLI.run(["agy", "use", "b"], agy, out: { _ in }, err: { _ in }) == 0)
+        #expect(agy.activeKey == "2")
+        #expect(CLI.quickStatus(paths: box.paths, tool: .agy) == "B")
+
+        var agyLaunched: [(URL?, [String])] = []
+        let agyRun = CLI.run(["agy", "run", "a", "--", "-c"], agy, out: { _ in }, err: { _ in }) {
+            agyLaunched.append(($0, $1)); return EACCES
+        }
+        #expect(agyRun == 126 && agy.activeKey == "default" && agyLaunched.count == 1 && agyLaunched[0].1 == ["-c"])
+    }
+
+    @Test func zshSnippetFollowsCodexHomeIndependently() throws {
+        try Zsh.install(box.paths)
+        let zsh = #"/bin/zsh -fc 'source ~/.zshrc; print -r -- "[${CLAUDE_CONFIG_DIR-unset}|${CODEX_HOME-unset}]"'"#
+        box.write("/tmp/codex 2\n", ".config/kawari/current-codex")
+        #expect(box.sh(zsh, env: ["CLAUDE_CONFIG_DIR": "/keep"]) == "[/keep|/tmp/codex 2]\n")
+        box.write("", ".config/kawari/current-codex")
+        #expect(box.sh(zsh, env: ["CODEX_HOME": "/old"]) == "[unset|unset]\n")
+    }
+
+    @Test func agyReloadSkipsUnchangedWritesAndRecoversFromCanceledLogin() throws {
+        let credA = Data(#"{"email":"alpha@gmail.com","access_token":"tok-a"}"#.utf8)
+        #expect(AgyVault.writeLive(credA, to: effects.memoryKeychain))
+        let kawari = Kawari(paths: box.paths, effects: effects, tool: .agy)
+        // 初始化和重载都不写钥匙串（备份存在本地文件）
+        #expect(effects.memoryKeychain.writeCount == 1)
+        kawari.reload()
+        #expect(effects.memoryKeychain.writeCount == 1)
+
+        // 添加新账号会清空活跃钥匙串并进入 pending；调用 cancelLogin 应立即恢复原账号并结束 pending
+        try kawari.addAccount()
+        #expect(kawari.pending == "2")
+        #expect(AgyVault.readLive(from: effects.memoryKeychain) == nil)
+        kawari.cancelLogin()
+        #expect(AgyVault.readLive(from: effects.memoryKeychain)?.data == credA)
+        #expect(kawari.pending == nil)
+    }
+
+    @Test func agyExternalOverwriteNeverCorruptsOtherSlotsAndSyncsActive() throws {
+        let credA = Data(#"{"id_token_email":"doxibubu@gmail.com","token":{"access_token":"a1"}}"#.utf8)
+        let credB = Data(#"{"id_token_email":"a227253007@gmail.com","token":{"access_token":"b1"}}"#.utf8)
+        #expect(AgyVault.writeLive(credA, to: effects.memoryKeychain))
+        let kawari = Kawari(paths: box.paths, effects: effects, tool: .agy)
+
+        // 加入账号 2 并切过去
+        #expect(AgyVault.writeBackup(credB, for: "2", in: box.paths))
+        try AgyVault.writeMeta(AgyVault.SlotMeta(key: "2", email: "a227253007@gmail.com"), in: box.paths)
+        kawari.reload()
+        kawari.activate(kawari.accounts[1])
+        #expect(kawari.activeKey == "2")
+
+        // 模拟后台旧进程刷新了 doxibubu 的 token，把全局钥匙串顶回了 doxibubu
+        let credARefreshed = Data(#"{"id_token_email":"doxibubu@gmail.com","token":{"access_token":"a2"}}"#.utf8)
+        #expect(AgyVault.writeLive(credARefreshed, to: effects.memoryKeychain))
+
+        // snapshot 严格校验邮箱：拒绝把 doxibubu 写进槽位 2
+        #expect(!AgyVault.snapshot((credARefreshed, "gemini", "antigravity"), for: "2", in: box.paths))
+        #expect(AgyVault.readBackup("2", in: box.paths) == credB)
+
+        // reload 自动把 activeKey 对齐到真实活跃的 default，把刷新后的 token 存回 default，槽位 2 完好无损
+        kawari.reload()
+        #expect(kawari.activeKey == "default")
+        #expect(AgyVault.readBackup("default", in: box.paths) == credARefreshed)
+        #expect(AgyVault.readBackup("2", in: box.paths) == credB)
+
+        // 一键切回账号 2
+        kawari.activate(kawari.accounts[1])
+        #expect(kawari.activeKey == "2")
+        #expect(AgyVault.readLive(from: effects.memoryKeychain)?.data == credB)
+    }
+
+    @Test func loginScriptPrependsBinaryDirToPath() {
+        let script = LoginScript.renderCodex(codex: "/Users/me/.local/share/fnm/aliases/default/bin/codex", dir: nil, opener: nil)
+        #expect(script.contains("export PATH='/Users/me/.local/share/fnm/aliases/default/bin':\"$PATH\""))
+    }
+
+    @Test func quotaDisplaySupportsUsedAndRemaining() {
+        #expect(QuotaDisplay.used.value(forUsed: 34) == 34)
+        #expect(QuotaDisplay.remaining.value(forUsed: 34) == 66)
+        #expect(QuotaDisplay.remaining.value(forUsed: 0) == 100)
+        #expect(QuotaDisplay.remaining.value(forUsed: 100) == 0)
+
+        box.signIn(".claude.json", "me@home.com", type: "claude_pro")
+        let reset = Int(Date().timeIntervalSince1970) + 3600
+        box.write(#"{"rate_limits":{"five_hour":{"used_percentage":34,"resets_at":\#(reset)},"seven_day":{"used_percentage":54,"resets_at":\#(reset)}}}"#,
+                  ".config/kawari/usage/default.json")
+        let kawari = Kawari(paths: box.paths, effects: effects)
+        #expect(CLI.status(kawari, display: .used) == "A 34%")
+        #expect(CLI.status(kawari, display: .remaining) == "A 66%")
+        #expect(CLI.quickStatus(paths: box.paths, display: .remaining) == "A 66%")
+        #expect(CLI.list(kawari, display: .remaining)[0].contains("5h  66%  7d  46%"))
+    }
+
+    @Test func codexSwitchDoesNotLeakOldRolloutLimitsToNewAccount() async throws {
+        writeCodexAuth(".codex/auth.json", email: "a@openai.test", plan: "plus")
+        writeCodexAuth(".codex-accounts/2/auth.json", email: "b@openai.test", plan: "pro")
+        let oldTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let switchTime = oldTime + 3600
+        let line = #"{"timestamp":"2027-01-15T08:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":500}},"rate_limits":{"primary":{"used_percent":82.0,"resets_at":1800018000}}}}"#
+        let file = box.home.appending(path: ".codex/sessions/2027/01/15/rollout-old.jsonl")
+        box.write(line + "\n", ".codex/sessions/2027/01/15/rollout-old.jsonl")
+        try FileManager.default.setAttributes([.modificationDate: oldTime], ofItemAtPath: file.path)
+
+        let kawari = Kawari(paths: box.paths, effects: effects, clock: { switchTime }, tool: .codex)
+        kawari.activate(kawari.accounts[1])
+        kawari.refreshTotals()
+        let deadline = Date() + 3
+        while !kawari.totals.loaded, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(kawari.totals.loaded)
+        #expect(kawari.limits["2"] == nil)  // 切换前的旧会话额度不能错安到新切过来的账号 2 上
+    }
+}
+
+// MARK: - 更新检查
+
+@MainActor
+struct UpdaterTests {
+    private func freshDefaults() -> (UserDefaults, String) {
+        let suite = "kawari.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        return (defaults, suite)
+    }
+
+    @Test func semVerParsesAndCompares() {
+        #expect(SemVer.parse("v0.3.2") == SemVer(major: 0, minor: 3, patch: 2))
+        #expect(SemVer.parse("0.10.0")! > SemVer.parse("0.9.9")!)
+        #expect(SemVer.parse("1.0") == SemVer(major: 1, minor: 0, patch: 0))
+        #expect(SemVer.parse("v0.4.0-beta.1") == nil)  // 预发布版本不推给正式用户
+        #expect(SemVer.parse("invalid") == nil)
+    }
+
+    @Test func extractsTagFromGitHubLocation() {
+        #expect(Updater.extractTag(from: "https://github.com/dogxii/kawari/releases/tag/v0.4.0") == "v0.4.0")
+        #expect(Updater.extractTag(from: "/dogxii/kawari/releases/tag/0.4.1?foo=1") == "0.4.1")
+        #expect(Updater.extractTag(from: "https://github.com/dogxii/kawari/releases") == nil)
+    }
+
+    @Test func autoCheckRespectsWeeklyIntervalAndFailureBackoff() async throws {
+        let (defaults, suite) = freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var now = Date(timeIntervalSince1970: 1_900_000_000)
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls = 0
+            var nextRelease: Updater.Release?
+            func hit() -> Updater.Release? { lock.withLock { calls += 1; return nextRelease } }
+        }
+        let counter = Counter()
+        let v04 = try #require(Updater.release(fromTag: "v0.4.0"))
+        counter.nextRelease = nil  // 首次离线失败
+
+        let updater = Updater(currentVersion: "0.3.1", defaults: defaults, clock: { now }, fetch: { counter.hit() })
+        updater.checkIfDue()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(counter.calls == 1 && updater.available == nil)
+
+        // 1 小时后仍在 12 小时失败退避期内：不重试
+        now += 3600
+        updater.checkIfDue()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(counter.calls == 1)
+
+        // 满 12 小时后恢复在线并检测到新版本
+        counter.nextRelease = v04
+        now += Updater.retryCooldown
+        updater.checkIfDue()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(counter.calls == 2 && updater.available == v04)
+
+        // 6 天后仍在 7 天冷却期内：不再请求
+        now += 6 * 86400
+        updater.checkIfDue()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(counter.calls == 2)
+
+        // 满 7 天后才再次检查
+        now += 86400
+        updater.checkIfDue()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(counter.calls == 3)
+
+        // 重启后若版本已升级到 0.4.0，旧缓存提示自动清除
+        let upgraded = Updater(currentVersion: "0.4.0", defaults: defaults, clock: { now }, fetch: { v04 })
+        #expect(upgraded.available == nil)
+    }
+
+    @Test func manualCheckReportsUpdateUpToDateAndFailure() async throws {
+        let (defaults, suite) = freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let v04 = try #require(Updater.release(fromTag: "v0.4.0"))
+        let updater = Updater(currentVersion: "0.3.1", defaults: defaults, fetch: { v04 })
+        let res1: Updater.CheckResult = await withCheckedContinuation { cont in
+            updater.checkNow { cont.resume(returning: $0) }
+        }
+        #expect(res1 == .updateAvailable(v04))
+
+        let latest = Updater(currentVersion: "0.4.0", defaults: defaults, fetch: { v04 })
+        let res2: Updater.CheckResult = await withCheckedContinuation { cont in
+            latest.checkNow { cont.resume(returning: $0) }
+        }
+        #expect(res2 == .upToDate("0.4.0"))
+
+        let offline = Updater(currentVersion: "0.4.0", defaults: defaults, fetch: { nil })
+        let res3: Updater.CheckResult = await withCheckedContinuation { cont in
+            offline.checkNow { cont.resume(returning: $0) }
+        }
+        #expect(res3 == .failed)
     }
 }

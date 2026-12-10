@@ -4,7 +4,8 @@ import AppKit
 /// 左键：账号面板 · 右键（或面板里的 ⋯）：菜单
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
-    private let kawari = Kawari()
+    private let kawari = Kawari(tool: Tool.selected)
+    private let updater = Updater()
     private var item: NSStatusItem!
     private var icons: [Ring: NSImage] = [:]
     private var nextRefresh: Timer?
@@ -32,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             button.setAccessibilityLabel("kawari")
         }
         kawari.onChange = { [weak self] in self?.refresh() }
+        updater.onChange = { [weak self] in self?.refresh() }
         kawari.restoreEnvironment()
         refresh()
     }
@@ -58,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         let (panel, popover) = loadPanel()
         kawari.reload()
         kawari.refreshTotals()
+        if Bundle.main.isApp { updater.checkIfDue() }
         panel.show()
         popover.contentSize = panel.frame.size
         NSApp.activate()
@@ -71,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         popover.behavior = .transient
         popover.delegate = self
         let panel = PanelView(kawari: kawari, menu: menu) { [unowned self] in rowMenu($0) }
+        panel.quotaDisplay = QuotaDisplay.current
+        panel.updateAvailable = updater.available != nil
         panel.onResize = { [weak popover] in popover?.contentSize = $0 }
         popover.contentViewController = NSViewController()
         popover.contentViewController?.view = panel
@@ -93,29 +98,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     }
 
     private func refresh() {
-        if watch == nil, kawari.integrated {
-            watch = DirectoryWatch(kawari.paths.usage) { [weak self] in self?.kawari.reloadUsage() }
+        if kawari.integrated || kawari.tool != .claude {
+            if watch?.isAlive != true, FileManager.default.fileExists(atPath: kawari.paths.usage.path) {
+                watch = DirectoryWatch(kawari.paths.usage) { [weak self] in self?.kawari.reloadUsage() }
+            }
+        } else {
+            watch = nil
         }
-        if supportWatch == nil {
+        if supportWatch?.isAlive != true {
             try? FileManager.default.createDirectory(at: kawari.paths.support, withIntermediateDirectories: true)
-            supportWatch = DirectoryWatch(kawari.paths.support) { [weak self] in self?.kawari.reload() }
+            supportWatch = DirectoryWatch(kawari.paths.support) { [weak self] in self?.kawari.reloadIfCurrentChanged() }
         }
+        let display = QuotaDisplay.current
+        panel?.quotaDisplay = display
+        panel?.updateAvailable = updater.available != nil
         if popover?.isShown == true { panel?.sync() }
         guard let button = item?.button else { return }
 
         let active = kawari.active
-        let level = kawari.fiveHour(active)
-        let key = Ring(step: level.map { Int(($0 * 24).rounded()) }, warn: (level ?? 0) >= 0.8,
+        let used = kawari.fiveHour(active)
+        let shown = used.map { display.value(forUsed: $0 * 100) / 100 }
+        let key = Ring(step: shown.map { Int(($0 * 24).rounded()) }, warn: (used ?? 0) >= 0.8,
                        initial: kawari.letter(active))
         if icons[key] == nil { icons[key] = Self.ring(key) }
         button.image = icons[key]
+        button.setAccessibilityLabel("kawari · \(kawari.tool.shortName)")
         button.setAccessibilityValue([
             active.email,
-            level.map { String(localized: "5 小时额度已用 \(Int(($0 * 100).rounded()))%") },
+            shown.map { value in
+                let pct = Int((value * 100).rounded())
+                return display == .remaining
+                    ? String(localized: "5 小时额度剩余 \(pct)%")
+                    : String(localized: "5 小时额度已用 \(pct)%")
+            },
         ].compactMap { $0 }.joined(separator: "，"))
 
         // 到下一次窗口重置时刷新，平时不唤醒
         nextRefresh?.invalidate()
+        nextRefresh = nil
         if let reset = kawari.nextReset() {
             nextRefresh = .onMain(after: reset.timeIntervalSinceNow + 1, tolerance: 10) { [weak self] in self?.refresh() }
         }
@@ -152,12 +172,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        menu.addItem(Item(String(localized: "添加账号…")) { [unowned self] in
+        menu.addItem(Item(String(localized: "添加 \(kawari.tool.shortName) 账号…")) { [unowned self] in
             do { try kawari.addAccount() } catch { NSSound.beep() }
         })
+        let toolsMenu = NSMenu()
+        for candidate in Tool.allCases {
+            toolsMenu.addItem(Item(candidate.displayName, on: candidate == kawari.tool) { [unowned self] in
+                kawari.selectTool(candidate)
+                if Bundle.main.isApp { Tool.select(candidate) }
+                kawari.refreshTotals()
+            })
+        }
+        let toolItem = NSMenuItem(title: String(localized: "当前工具"), action: nil, keyEquivalent: "")
+        toolItem.submenu = toolsMenu
+        menu.addItem(toolItem)
+        if kawari.tool != .claude, kawari.active.signedIn {
+            menu.addItem(Item(String(localized: "刷新额度")) { [unowned self] in kawari.forceRefreshQuota() })
+        }
         menu.addItem(.separator())
         menu.addItem(Item(String(localized: "接入 Claude Code"), on: kawari.integrated) { [unowned self] in
-            try? kawari.setIntegrated(!kawari.integrated)
+            let enable = !kawari.integrated
+            do {
+                try kawari.setIntegrated(enable)
+            } catch {
+                let alert = NSAlert(error: error)
+                if enable {
+                    alert.messageText = String(localized: "无法接入 Claude Code")
+                    alert.informativeText = error.localizedDescription + "\n\n" + String(localized: "kawari 已撤回这次的改动。")
+                }
+                NSApp.activate()
+                alert.runModal()
+            }
         })
         if Bundle.main.isApp {
             menu.addItem(Item(String(localized: "开机启动"), on: LoginItem.enabled) { LoginItem.toggle() })
@@ -175,6 +220,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                                         note: String(localized: "选 Chrome 或 Edge 时，每个账号单独保存登录状态"),
                                         select: LoginBrowser.select))
             }
+            let quotaMenu = NSMenu()
+            let currentDisplay = QuotaDisplay.current
+            quotaMenu.addItem(Item(String(localized: "已用额度"), on: currentDisplay == .used) { [unowned self] in
+                QuotaDisplay.select(.used)
+                refresh()
+            })
+            quotaMenu.addItem(Item(String(localized: "剩余额度"), on: currentDisplay == .remaining) { [unowned self] in
+                QuotaDisplay.select(.remaining)
+                refresh()
+            })
+            let quotaItem = NSMenuItem(title: String(localized: "额度显示"), action: nil, keyEquivalent: "")
+            quotaItem.submenu = quotaMenu
+            menu.addItem(quotaItem)
+            let refreshMenu = NSMenu()
+            let currentRefresh = QuotaRefresh.current
+            for option in QuotaRefresh.allCases {
+                if option == .manual { refreshMenu.addItem(.separator()) }
+                refreshMenu.addItem(Item(option.title, on: currentRefresh == option) {
+                    QuotaRefresh.select(option)
+                })
+            }
+            refreshMenu.addItem(.separator())
+            refreshMenu.addItem(NSMenuItem(title: String(localized: "打开面板或切换 AGY 账号时按此间隔刷新"), action: nil, keyEquivalent: ""))
+            let refreshItem = NSMenuItem(title: String(localized: "自动刷新额度"), action: nil, keyEquivalent: "")
+            refreshItem.submenu = refreshMenu
+            menu.addItem(refreshItem)
             let languages = NSMenu()
             let selected = Language.selected
             languages.addItem(Item(String(localized: "跟随系统"), on: selected == nil) { Language.select(nil) })
@@ -187,11 +258,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             menu.addItem(language)
         }
         menu.addItem(.separator())
+        if let release = updater.available {
+            menu.addItem(Item(String(localized: "发现新版本 \(release.tag)…")) {
+                NSWorkspace.shared.open(release.url)
+            })
+        }
+        let checkItem = Item(updater.checking ? String(localized: "正在检查更新…") : String(localized: "检查更新…")) {
+            [unowned self] in checkForUpdates()
+        }
+        checkItem.isEnabled = !updater.checking
+        menu.addItem(checkItem)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         menu.addItem(Item(["kawari", version, "· GitHub"].compactMap { $0 }.joined(separator: " ")) {
-            NSWorkspace.shared.open(URL(string: "https://github.com/dogxii/kawari")!)
+            NSWorkspace.shared.open(Updater.repoURL)
         })
         menu.addItem(Item(String(localized: "退出 kawari"), key: "q") { NSApp.terminate(nil) })
+    }
+
+    private func checkForUpdates() {
+        updater.checkNow { result in
+            let alert = NSAlert()
+            switch result {
+            case .updateAvailable(let release):
+                alert.messageText = String(localized: "发现新版本 \(release.tag)")
+                alert.informativeText = String(localized: "当前版本 \(self.updater.currentVersionString)，可以前往 GitHub 下载最新版本。")
+                alert.addButton(withTitle: String(localized: "前往下载"))
+                alert.addButton(withTitle: String(localized: "稍后"))
+                NSApp.activate()
+                if alert.runModal() == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(release.url)
+                }
+            case .upToDate(let current):
+                alert.messageText = String(localized: "已是最新版本")
+                alert.informativeText = String(localized: "kawari \(current) 已经是最新版本。")
+                NSApp.activate()
+                alert.runModal()
+            case .failed:
+                alert.messageText = String(localized: "无法检查更新")
+                alert.informativeText = String(localized: "请检查网络连接，或直接前往 GitHub 查看新版本。")
+                alert.addButton(withTitle: String(localized: "打开 GitHub"))
+                alert.addButton(withTitle: String(localized: "好"))
+                NSApp.activate()
+                if alert.runModal() == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(Updater.latestURL)
+                }
+            }
+        }
     }
 
     /// 跟随系统，或者选一个装了的 App。note 没有动作，菜单会把它显示成灰色的说明
@@ -243,11 +355,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     private func rowMenu(_ account: Account) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.addItem(Item(account.signedIn ? String(localized: "重新登录…") : String(localized: "登录…")) {
-            [unowned self] in kawari.login(account)
-        })
-        menu.addItem(Item(String(localized: "在访达中显示")) { [unowned self] in
-            NSWorkspace.shared.activateFileViewerSelecting([account.dir ?? kawari.paths.primary])
+        if kawari.pending == account.key {
+            menu.addItem(Item(String(localized: "取消登录")) { [unowned self] in kawari.cancelLogin() })
+        } else {
+            menu.addItem(Item(account.signedIn ? String(localized: "重新登录…") : String(localized: "登录…")) {
+                [unowned self] in kawari.login(account)
+            })
+        }
+        let folder: URL = switch kawari.tool {
+        case .claude: account.dir ?? kawari.paths.primary
+        case .codex: account.dir ?? kawari.paths.codexPrimary
+        case .agy: kawari.paths.agyHome
+        }
+        menu.addItem(Item(String(localized: "在访达中显示")) {
+            NSWorkspace.shared.activateFileViewerSelecting([folder])
         })
         if !account.isPrimary {
             menu.addItem(.separator())
@@ -259,10 +380,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     private func confirmRemove(_ account: Account) {
         let alert = NSAlert()
         alert.messageText = String(localized: "移除 \(account.email ?? String(localized: "这个账号"))？")
-        alert.informativeText = String(localized: "会退出它的登录，把它的目录移到废纸篓，并删除 kawari 为它保留的浏览器数据。会话记录与设置是共用的，不受影响。")
+        alert.informativeText = kawari.tool == .agy
+            ? String(localized: "会删除 kawari 为它保存的登录快照与浏览器数据。会话记录与设置是共用的，不受影响。")
+            : String(localized: "会退出它的登录，把它的目录移到废纸篓，并删除 kawari 为它保留的浏览器数据。会话记录与设置是共用的，不受影响。")
         alert.addButton(withTitle: String(localized: "移除"))
         alert.addButton(withTitle: String(localized: "取消"))
         alert.buttons[0].hasDestructiveAction = true
+        NSApp.activate()
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         kawari.remove(account) { [weak self] removed in if !removed { self?.removeFailed(account) } }
     }
@@ -275,12 +399,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         alert.addButton(withTitle: String(localized: "仍然移除"))
         alert.addButton(withTitle: String(localized: "取消"))
         alert.buttons[0].hasDestructiveAction = true
+        NSApp.activate()
         if alert.runModal() == .alertFirstButtonReturn { kawari.remove(account, force: true) }
     }
 }
 
 @MainActor
-private final class Item: NSMenuItem {
+final class Item: NSMenuItem {
     private let handler: @MainActor () -> Void
 
     init(_ title: String, on: Bool = false, key: String = "", _ handler: @escaping @MainActor () -> Void) {

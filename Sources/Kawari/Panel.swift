@@ -31,6 +31,8 @@ final class PanelView: NSView {
     private var ticker: Timer?
     private let card = HoverCard()
     private var hoveredKey: String?
+    var quotaDisplay: QuotaDisplay = .used { didSet { if quotaDisplay != oldValue { sync() } } }
+    var updateAvailable = false { didSet { if updateAvailable != oldValue { footer.updateAvailable = updateAvailable } } }
     var onResize: (NSSize) -> Void = { _ in }
 
     init(kawari: Kawari, menu: NSMenu, rowMenu: @escaping (Account) -> NSMenu) {
@@ -40,10 +42,21 @@ final class PanelView: NSView {
         super.init(frame: CGRect(x: 0, y: 0, width: Self.width, height: 100))
         self.menu = menu
         [summary, usage, footer].forEach(addSubview)
+        summary.onCycleTool = { [unowned self] in switchTool(kawari.tool.next) }
+        summary.onSelectTool = { [unowned self] in switchTool($0) }
         footer.onAdd = { [unowned self] in add() }
         footer.onMore = { [unowned self] button in
             more.popUp(positioning: nil, at: CGPoint(x: 0, y: button.bounds.maxY + 4), in: button)
         }
+    }
+
+    private func switchTool(_ tool: Tool) {
+        hoveredKey = nil
+        updateCard()
+        kawari.selectTool(tool)
+        if Bundle.main.isApp { Tool.select(tool) }
+        sync()
+        kawari.refreshTotals()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -54,6 +67,7 @@ final class PanelView: NSView {
     /// 面板打开期间每 30 秒刷新倒计时，关闭即停
     func show() {
         sync()
+        ticker?.invalidate()
         ticker = .onMain(after: 30, every: 30, tolerance: 5) { [weak self] in self?.sync() }
     }
 
@@ -61,6 +75,9 @@ final class PanelView: NSView {
         ticker?.invalidate()
         ticker = nil
         hoveredKey = nil
+        summary.resetHover()
+        rows.forEach { $0.resetHover() }
+        footer.resetHover()
         updateCard()
     }
 
@@ -68,14 +85,15 @@ final class PanelView: NSView {
         guard let key = hoveredKey, let limits = kawari.limits[key],
               let index = kawari.accounts.firstIndex(where: { $0.key == key }), index < rows.count
         else { return card.dismiss() }
-        card.present(limits, now: kawari.now, beside: rows[index])
+        card.present(limits, display: quotaDisplay, now: kawari.now, beside: rows[index])
     }
 
     func sync() {
         let accounts = kawari.accounts, now = kawari.now
         let active = kawari.active
         summary.update(active, letter: kawari.letter(active), limits: kawari.limits[active.key],
-                       integrated: kawari.integrated, now: now)
+                       integrated: !kawari.needsIntegrationBanner, tool: kawari.tool,
+                       display: quotaDisplay, now: now)
         summary.contextMenu = { [unowned self] in rowMenu(active) }
 
         if rows.count != accounts.count {
@@ -85,8 +103,11 @@ final class PanelView: NSView {
         }
         for (row, account) in zip(rows, accounts) {
             row.update(account, letter: kawari.letter(account), active: account.key == kawari.activeKey,
-                       pending: kawari.pending == account.key, limits: kawari.limits[account.key], now: now)
-            row.onClick = { [unowned self] in kawari.activate(account) }
+                       pending: kawari.pending == account.key, limits: kawari.limits[account.key],
+                       display: quotaDisplay, now: now)
+            row.onClick = { [unowned self] in
+                if kawari.pending == account.key { kawari.cancelLogin() } else { kawari.activate(account) }
+            }
             row.contextMenu = { [unowned self] in
                 hoveredKey = nil
                 updateCard()
@@ -99,16 +120,20 @@ final class PanelView: NSView {
             }
         }
 
-        if kawari.integrated {
+        if !kawari.needsIntegrationBanner {
             banner?.removeFromSuperview()
             banner = nil
-        } else if banner == nil {
-            let banner = Banner()
-            banner.onConnect = { [unowned self] in connect() }
-            addSubview(banner)
-            self.banner = banner
+        } else {
+            if banner == nil {
+                let banner = Banner()
+                banner.onConnect = { [unowned self] in connect() }
+                addSubview(banner)
+                self.banner = banner
+            }
+            banner?.tool = kawari.tool
         }
-        usage.update(kawari.totals)
+        usage.isHidden = !kawari.supportsLocalTokens
+        if kawari.supportsLocalTokens { usage.update(kawari.totals) }
         layoutPanel()
         updateCard()
         needsDisplay = true
@@ -141,9 +166,11 @@ final class PanelView: NSView {
         y -= AccountRow.padding
         separate()
 
-        usage.frame = CGRect(x: 0, y: y, width: width, height: UsageView.height)
-        y += UsageView.height
-        separate()
+        if kawari.supportsLocalTokens {
+            usage.frame = CGRect(x: 0, y: y, width: width, height: UsageView.height)
+            y += UsageView.height
+            separate()
+        }
 
         // 按钮在操作栏里垂直居中，操作栏上下各留出与 gap 相当的空白
         footer.frame = CGRect(x: 0, y: y - Self.gap + 2, width: width, height: Footer.height)
@@ -173,12 +200,16 @@ final class PanelView: NSView {
             let alert = NSAlert(error: error)
             alert.messageText = String(localized: "无法接入 Claude Code")
             alert.informativeText = error.localizedDescription + "\n\n" + String(localized: "kawari 已撤回这次的改动。")
+            NSApp.activate()
             alert.runModal()
         }
     }
 
     /// 按账号字母（A、B、C…）或数字 1–9 直接切换
     override func keyDown(with event: NSEvent) {
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+            return super.keyDown(with: event)
+        }
         let key = (event.charactersIgnoringModifiers ?? "").uppercased()
         let index = Int(key).map { $0 - 1 } ?? kawari.accounts.firstIndex { kawari.letter($0) == key }
         if let index, kawari.accounts.indices.contains(index) {
@@ -229,19 +260,21 @@ private func resetCaption(_ window: Window?, now: Date) -> String {
 
 /// 标题与百分比一行，粗一点的进度条，下面一行写什么时候重置；共 45pt 高
 @MainActor
-private func drawMeter(_ title: String, _ window: Window?, y: CGFloat, left: CGFloat, right: CGFloat, now: Date) {
+private func drawMeter(_ title: String, _ window: Window?, y: CGFloat, left: CGFloat, right: CGFloat,
+                       display: QuotaDisplay = .used, now: Date) {
     let used = window?.used(at: now) ?? 0
+    let shown = display.value(forUsed: used)
     Text.draw(title, Text.label, .labelColor, in: CGRect(x: left, y: y, width: 120, height: 16))
-    Text.draw("\(Int(used.rounded()))%", Text.percent, used >= 80 ? meterColor(used) : .labelColor,
+    Text.draw("\(Int(shown.rounded()))%", Text.percent, used >= 80 ? meterColor(used) : .labelColor,
               in: CGRect(x: right - 70, y: y - 1, width: 70, height: 17), align: .right)
 
     let track = CGRect(x: left, y: y + 20, width: right - left, height: 6)
     NSColor.labelColor.withAlphaComponent(0.1).setFill()
     NSBezierPath(roundedRect: track, xRadius: 3, yRadius: 3).fill()
-    if used > 0 {
+    if shown > 0 {
         meterColor(used).setFill()
         var fill = track
-        fill.size.width = max(track.width * used / 100, track.height)
+        fill.size.width = max(track.width * shown / 100, track.height)
         NSBezierPath(roundedRect: fill, xRadius: 3, yRadius: 3).fill()
     }
     Text.draw(resetCaption(window, now: now), Text.caption, .secondaryLabelColor,
@@ -256,23 +289,50 @@ private final class Summary: NSView {
     private var letter = "A"
     private var limits: Limits?
     private var integrated = false
+    private var tool: Tool = .claude
+    private var display: QuotaDisplay = .used
     private var now = Date()
+    private let toolButton = ToolButton()
     var contextMenu: () -> NSMenu = { NSMenu() }
+    var onCycleTool: () -> Void = {}
+    var onSelectTool: (Tool) -> Void = { _ in }
 
     override var isFlipped: Bool { true }
 
-    /// 有额度：身份 + 两组额度；接入后还没数据或未登录：身份 + 提示；未接入（顶部已有横幅）：只有身份
-    var height: CGFloat {
-        if account.signedIn, limits != nil { return 141 }
-        return account.signedIn && !integrated ? 26 : 70
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        toolButton.onClick = { [unowned self] in onCycleTool() }
+        toolButton.onSelect = { [unowned self] in onSelectTool($0) }
+        addSubview(toolButton)
     }
 
-    func update(_ account: Account, letter: String, limits: Limits?, integrated: Bool, now: Date) {
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let side: CGFloat = 26
+        toolButton.frame = CGRect(x: bounds.width - PanelView.inset - side + 3, y: 0, width: side, height: side)
+    }
+
+    func resetHover() { toolButton.resetHover() }
+
+    /// 有额度：身份 + 额度条（有第二组额度时增高）；接入后还没数据或未登录：身份 + 提示；未接入（顶部已有横幅）或 AGY 已登录无本地额度：只有身份
+    var height: CGFloat {
+        if account.signedIn, let limits { return limits.extra != nil ? 197 : 141 }
+        if account.signedIn && (!integrated || tool == .agy) { return 26 }
+        return 70
+    }
+
+    func update(_ account: Account, letter: String, limits: Limits?, integrated: Bool, tool: Tool,
+                display: QuotaDisplay, now: Date) {
         self.account = account
         self.letter = letter
         self.limits = limits
         self.integrated = integrated
+        self.tool = tool
+        self.display = display
         self.now = now
+        toolButton.tool = tool
         needsDisplay = true
     }
 
@@ -282,23 +342,293 @@ private final class Summary: NSView {
         let left = PanelView.inset, right = bounds.width - PanelView.inset
         drawBadge(letter, in: CGRect(x: left, y: 0, width: 26, height: 26), active: true,
                   signedIn: account.signedIn, font: Text.badgeLarge)
+        let textWidth = right - left - 36 - 30  // 给右上角工具切换图标留出空间
         let title = account.email ?? String(localized: "未登录")
-        Text.draw(title, Text.headline, .labelColor, in: CGRect(x: left + 36, y: -1, width: right - left - 36, height: 18))
+        Text.draw(title, Text.headline, .labelColor, in: CGRect(x: left + 36, y: -1, width: textWidth, height: 18))
         let detail = [account.plan, String(localized: "当前账号")].compactMap { $0 }.joined(separator: " · ")
-        Text.draw(detail, Text.caption, .secondaryLabelColor, in: CGRect(x: left + 36, y: 16, width: right - left - 36, height: 15))
+        Text.draw(detail, Text.caption, .secondaryLabelColor, in: CGRect(x: left + 36, y: 16, width: textWidth, height: 15))
 
         guard account.signedIn, let limits else {
-            guard !account.signedIn || integrated else { return }
-            let hint = account.signedIn ? String(localized: "用这个账号运行一次 Claude Code 后显示额度")
-                : String(localized: "右键这里登录")
+            guard !account.signedIn || (integrated && tool != .agy) else { return }
+            let hint: String
+            if !account.signedIn {
+                hint = String(localized: "右键这里登录")
+            } else if tool == .codex {
+                hint = String(localized: "用这个账号运行一次 Codex 后显示额度")
+            } else {
+                hint = String(localized: "用这个账号运行一次 Claude Code 后显示额度")
+            }
             let box = CGRect(x: left - PanelView.bleed, y: 40, width: right - left + PanelView.bleed * 2, height: 30)
             NSColor.labelColor.withAlphaComponent(0.05).setFill()
             NSBezierPath(roundedRect: box, xRadius: 7, yRadius: 7).fill()
             Text.draw(hint, Text.caption, .secondaryLabelColor, in: box.insetBy(dx: 10, dy: 8), align: .center)
             return
         }
-        drawMeter(String(localized: "5 小时"), limits.fiveHour, y: 40, left: left, right: right, now: now)
-        drawMeter(String(localized: "7 天"), limits.sevenDay, y: 96, left: left, right: right, now: now)
+        drawMeter(String(localized: "5 小时"), limits.fiveHour, y: 40, left: left, right: right, display: display, now: now)
+        drawMeter(String(localized: "7 天"), limits.sevenDay, y: 96, left: left, right: right, display: display, now: now)
+        if let extra = limits.extra {
+            drawMeter("Claude / GPT", extra, y: 152, left: left, right: right, display: display, now: now)
+        }
+    }
+}
+
+/// 面板右上角的工具切换图标：左键在 Claude → Codex → AGY 间轮切，右键可直接选择
+@MainActor
+private final class ToolButton: NSView {
+    var tool: Tool = .claude {
+        didSet {
+            toolTip = String(localized: "\(tool.displayName) · 点击切换到 \(tool.next.displayName)")
+            setAccessibilityRole(.button)
+            setAccessibilityLabel(tool.displayName)
+            setAccessibilityHelp(toolTip)
+            needsDisplay = true
+        }
+    }
+    var onClick: () -> Void = {}
+    var onSelect: (Tool) -> Void = { _ in }
+    private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var pressed = false { didSet { if pressed != oldValue { needsDisplay = true } } }
+
+    override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let current = tool
+        tool = current
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func resetHover() {
+        hovered = false
+        pressed = false
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.filter { $0.owner === self }.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; pressed = false }
+    override func mouseDown(with event: NSEvent) { pressed = true }
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        pressed = false
+        if inside { onClick() }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick()
+        return true
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for candidate in Tool.allCases {
+            menu.addItem(Item(candidate.displayName, on: candidate == tool) { [weak self] in
+                self?.onSelect(candidate)
+            })
+        }
+        return menu
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovered || pressed {
+            NSColor.labelColor.withAlphaComponent(pressed ? 0.14 : 0.08).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+        }
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let iconRect = bounds.insetBy(dx: 5, dy: 5)
+        let (path, color): (CGPath, NSColor) = switch tool {
+        case .claude: (Self.claudePath, NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1))  // #D97757
+        case .codex: (Self.codexPath, .labelColor)
+        case .agy: (Self.agyPath, NSColor(srgbRed: 0.259, green: 0.522, blue: 0.957, alpha: 1))  // #4285F4
+        }
+        ctx.saveGState()
+        ctx.translateBy(x: iconRect.minX, y: iconRect.minY)
+        ctx.scaleBy(x: iconRect.width / 24, y: iconRect.height / 24)
+        ctx.addPath(path)
+        ctx.setFillColor(color.cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    // 官方 24×24 矢量路径（Simple Icons / 官方品牌标志）
+    private static let claudePath = SVGPath.parse(
+        "m4.714 15.956l4.718-2.648l.079-.23l-.08-.128h-.23l-.79-.048l-2.695-.073l-2.337-.097l-2.265-.122l-.57-.121l-.535-.704l.055-.353l.48-.321l.685.06l1.518.104l2.277.157l1.651.098l2.447.255h.389l.054-.158l-.133-.097l-.103-.098l-2.356-1.596l-2.55-1.688l-1.336-.972l-.722-.491L2 6.223l-.158-1.008l.656-.722l.88.06l.224.061l.893.686l1.906 1.476l2.49 1.833l.364.304l.146-.104l.018-.072l-.164-.274l-1.354-2.446l-1.445-2.49l-.644-1.032l-.17-.619a3 3 0 0 1-.103-.729L6.287.133L6.7 0l.995.134l.42.364l.619 1.415L9.735 4.14l1.555 3.03l.455.898l.243.832l.09.255h.159V9.01l.127-1.706l.237-2.095l.23-2.695l.08-.76l.376-.91l.747-.492l.583.28l.48.685l-.067.444l-.286 1.851l-.558 2.903l-.365 1.942h.213l.243-.242l.983-1.306l1.652-2.064l.728-.82l.85-.904l.547-.431h1.032l.759 1.129l-.34 1.166l-1.063 1.347l-.88 1.142l-1.263 1.7l-.79 1.36l.074.11l.188-.02l2.853-.606l1.542-.28l1.84-.315l.832.388l.09.395l-.327.807l-1.967.486l-2.307.462l-3.436.813l-.043.03l.049.061l1.548.146l.662.036h1.62l3.018.225l.79.522l.473.638l-.08.485l-1.213.62l-1.64-.389l-3.825-.91l-1.31-.329h-.183v.11l1.093 1.068l2.003 1.81l2.508 2.33l.127.578l-.321.455l-.34-.049l-2.204-1.657l-.85-.747l-1.925-1.62h-.127v.17l.443.649l2.343 3.521l.122 1.08l-.17.353l-.607.213l-.668-.122l-1.372-1.924l-1.415-2.168l-1.141-1.943l-.14.08l-.674 7.254l-.316.37l-.728.28l-.607-.461l-.322-.747l.322-1.476l.388-1.924l.316-1.53l.285-1.9l.17-.632l-.012-.042l-.14.018l-1.432 1.967l-2.18 2.945l-1.724 1.845l-.413.164l-.716-.37l.066-.662l.401-.589l2.386-3.036l1.439-1.882l.929-1.086l-.006-.158h-.055L4.138 18.56l-1.13.146l-.485-.456l.06-.746l.231-.243l1.907-1.312Z"
+    )
+    private static let codexPath = SVGPath.parse(
+        "M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"
+    )
+    private static let agyPath = SVGPath.parse(
+        "M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23c4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91Z"
+    )
+}
+
+/// 极简 SVG path（d 属性）解析器：支持 M/L/H/V/C/S/A/Z 及相对命令，用于渲染官方矢量图标
+private enum SVGPath {
+    static func parse(_ d: String) -> CGPath {
+        let chars = Array(d.utf8)
+        var i = 0
+        let count = chars.count
+        let path = CGMutablePath()
+        var current = CGPoint.zero
+        var start = CGPoint.zero
+        var lastControl = CGPoint.zero
+        var lastCmd: UInt8 = 0
+
+        func skipSep() {
+            while i < count, chars[i] == 0x20 || chars[i] == 0x09 || chars[i] == 0x0A || chars[i] == 0x0D || chars[i] == 0x2C {
+                i += 1
+            }
+        }
+
+        func isLetter(_ c: UInt8) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+        func readFlag() -> Bool {
+            skipSep()
+            guard i < count else { return false }
+            let val = chars[i] == 0x31  // '1'
+            i += 1
+            return val
+        }
+
+        func readNumber() -> CGFloat {
+            skipSep()
+            let begin = i
+            if i < count, chars[i] == 0x2B || chars[i] == 0x2D { i += 1 }
+            var hasDot = false
+            while i < count {
+                let c = chars[i]
+                if c >= 0x30 && c <= 0x39 { i += 1 }
+                else if c == 0x2E && !hasDot { hasDot = true; i += 1 }
+                else { break }
+            }
+            if i < count, chars[i] == 0x65 || chars[i] == 0x45 {
+                i += 1
+                if i < count, chars[i] == 0x2B || chars[i] == 0x2D { i += 1 }
+                while i < count, chars[i] >= 0x30 && chars[i] <= 0x39 { i += 1 }
+            }
+            guard i > begin else { return 0 }
+            return CGFloat(Double(String(decoding: chars[begin..<i], as: UTF8.self)) ?? 0)
+        }
+
+        /// W3C SVG 端点转圆心椭圆弧（F.6.5），用平滑三次贝塞尔段近似（每段 ≤ 90°）
+        func addArc(rx inRx: CGFloat, ry inRy: CGFloat, rotationDeg: CGFloat, largeArc: Bool, sweep: Bool, to end: CGPoint) {
+            var rx = abs(inRx), ry = abs(inRy)
+            guard rx > 0, ry > 0, current != end else {
+                path.addLine(to: end); current = end; return
+            }
+            let phi = rotationDeg * .pi / 180
+            let cosP = cos(phi), sinP = sin(phi)
+            let dx2 = (current.x - end.x) / 2, dy2 = (current.y - end.y) / 2
+            let x1p = cosP * dx2 + sinP * dy2
+            let y1p = -sinP * dx2 + cosP * dy2
+            let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+            if lambda > 1 { let s = sqrt(lambda); rx *= s; ry *= s }
+            let rx2 = rx * rx, ry2 = ry * ry, x1p2 = x1p * x1p, y1p2 = y1p * y1p
+            let num = max(0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2)
+            let den = rx2 * y1p2 + ry2 * x1p2
+            let coef = (largeArc == sweep ? -1.0 : 1.0) * sqrt(den == 0 ? 0 : num / den)
+            let cxp = coef * (rx * y1p / ry), cyp = coef * (-ry * x1p / rx)
+            let cx = cosP * cxp - sinP * cyp + (current.x + end.x) / 2
+            let cy = sinP * cxp + cosP * cyp + (current.y + end.y) / 2
+
+            func angle(_ ux: CGFloat, _ uy: CGFloat, _ vx: CGFloat, _ vy: CGFloat) -> CGFloat {
+                let dot = ux * vx + uy * vy
+                let mag = sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+                let ratio = min(max(mag == 0 ? 1 : dot / mag, -1), 1)
+                return (ux * vy - uy * vx < 0 ? -1 : 1) * acos(ratio)
+            }
+            let theta1 = angle(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry)
+            var dTheta = angle((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
+            if !sweep && dTheta > 0 { dTheta -= 2 * .pi }
+            if sweep && dTheta < 0 { dTheta += 2 * .pi }
+
+            let segments = max(1, Int(ceil(abs(dTheta) / (.pi / 2))))
+            let delta = dTheta / CGFloat(segments)
+            let alpha = (4.0 / 3.0) * tan(delta / 4.0)
+            for s in 0..<segments {
+                let t1 = theta1 + CGFloat(s) * delta
+                let t2 = t1 + delta
+                let c1 = cos(t1), s1 = sin(t1), c2 = cos(t2), s2 = sin(t2)
+                func map(_ px: CGFloat, _ py: CGFloat) -> CGPoint {
+                    CGPoint(x: cosP * rx * px - sinP * ry * py + cx, y: sinP * rx * px + cosP * ry * py + cy)
+                }
+                path.addCurve(to: map(c2, s2),
+                              control1: map(c1 - alpha * s1, s1 + alpha * c1),
+                              control2: map(c2 + alpha * s2, s2 - alpha * c2))
+            }
+            current = end
+        }
+
+        var cmd: UInt8 = 0
+        while true {
+            skipSep()
+            guard i < count else { break }
+            if isLetter(chars[i]) {
+                cmd = chars[i]
+                i += 1
+            } else if cmd == 0 {
+                break
+            }
+            let rel = cmd >= 97
+            switch cmd {
+            case 0x4D, 0x6D:  // M / m
+                let x = readNumber(), y = readNumber()
+                let p = rel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                path.move(to: p)
+                current = p; start = p; lastControl = p
+                cmd = rel ? 0x6C : 0x4C  // 后续坐标对按 L/l 处理
+            case 0x4C, 0x6C:  // L / l
+                let x = readNumber(), y = readNumber()
+                let p = rel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                path.addLine(to: p)
+                current = p; lastControl = p
+            case 0x48, 0x68:  // H / h
+                let x = readNumber()
+                let p = CGPoint(x: rel ? current.x + x : x, y: current.y)
+                path.addLine(to: p)
+                current = p; lastControl = p
+            case 0x56, 0x76:  // V / v
+                let y = readNumber()
+                let p = CGPoint(x: current.x, y: rel ? current.y + y : y)
+                path.addLine(to: p)
+                current = p; lastControl = p
+            case 0x43, 0x63:  // C / c
+                let x1 = readNumber(), y1 = readNumber(), x2 = readNumber(), y2 = readNumber(), x = readNumber(), y = readNumber()
+                let c1 = rel ? CGPoint(x: current.x + x1, y: current.y + y1) : CGPoint(x: x1, y: y1)
+                let c2 = rel ? CGPoint(x: current.x + x2, y: current.y + y2) : CGPoint(x: x2, y: y2)
+                let p = rel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                path.addCurve(to: p, control1: c1, control2: c2)
+                current = p; lastControl = c2
+            case 0x53, 0x73:  // S / s
+                let x2 = readNumber(), y2 = readNumber(), x = readNumber(), y = readNumber()
+                let isCurve = lastCmd == 0x43 || lastCmd == 0x63 || lastCmd == 0x53 || lastCmd == 0x73
+                let c1 = isCurve ? CGPoint(x: 2 * current.x - lastControl.x, y: 2 * current.y - lastControl.y) : current
+                let c2 = rel ? CGPoint(x: current.x + x2, y: current.y + y2) : CGPoint(x: x2, y: y2)
+                let p = rel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                path.addCurve(to: p, control1: c1, control2: c2)
+                current = p; lastControl = c2
+            case 0x41, 0x61:  // A / a
+                let rx = readNumber(), ry = readNumber(), rot = readNumber()
+                let large = readFlag(), sweep = readFlag()
+                let x = readNumber(), y = readNumber()
+                let p = rel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                addArc(rx: rx, ry: ry, rotationDeg: rot, largeArc: large, sweep: sweep, to: p)
+                lastControl = current
+            case 0x5A, 0x7A:  // Z / z
+                path.closeSubpath()
+                current = start; lastControl = start
+            default:
+                break
+            }
+            lastCmd = cmd
+        }
+        return path
     }
 }
 
@@ -314,6 +644,7 @@ private final class AccountRow: NSView {
     private var active = false
     private var pending = false
     private var limits: Limits?
+    private var display: QuotaDisplay = .used
     private var now = Date()
     private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
     private var overAction = false { didSet { if overAction != oldValue { needsDisplay = true } } }
@@ -323,9 +654,10 @@ private final class AccountRow: NSView {
 
     override var isFlipped: Bool { true }
 
-    /// 悬停时最右侧的操作：其他账号是「切换」，未登录是「登录」，当前账号不需要操作
+    /// 悬停时最右侧的操作：等待登录中是「取消」，未登录是「登录」，其他账号是「切换」，当前账号不需要操作
     private var action: String? {
-        if !account.signedIn { return pending ? nil : String(localized: "登录") }
+        if pending { return String(localized: "取消") }
+        if !account.signedIn { return String(localized: "登录") }
         return active ? nil : String(localized: "切换")
     }
 
@@ -335,12 +667,14 @@ private final class AccountRow: NSView {
         return CGRect(x: bounds.width - PanelView.bleed - width + 4, y: 5, width: width, height: 20)  // 胶囊比文字边线多出 4pt
     }
 
-    func update(_ account: Account, letter: String, active: Bool, pending: Bool, limits: Limits?, now: Date) {
+    func update(_ account: Account, letter: String, active: Bool, pending: Bool, limits: Limits?,
+                display: QuotaDisplay, now: Date) {
         self.account = account
         self.letter = letter
         self.active = active
         self.pending = pending
         self.limits = limits
+        self.display = display
         self.now = now
         setAccessibilityRole(.button)
         setAccessibilityLabel([letter, account.email ?? String(localized: "未登录"), active ? String(localized: "当前账号") : nil]
@@ -353,7 +687,8 @@ private final class AccountRow: NSView {
     private var quotaHelp: String? {
         guard account.signedIn, let limits else { return nil }
         return [(String(localized: "5 小时"), limits.fiveHour), (String(localized: "7 天"), limits.sevenDay)].map { title, window in
-            "\(title) \(Int((window?.used(at: now) ?? 0).rounded()))%，\(resetCaption(window, now: now))"
+            let shown = Int(display.value(forUsed: window?.used(at: now) ?? 0).rounded())
+            return "\(title) \(shown)%，\(resetCaption(window, now: now))"
         }.joined(separator: "；")
     }
 
@@ -373,6 +708,10 @@ private final class AccountRow: NSView {
         overAction = false
         onHover(false)
     }
+    func resetHover() {
+        hovered = false
+        overAction = false
+    }
     override func mouseMoved(with event: NSEvent) {
         overAction = actionRect.contains(convert(event.locationInWindow, from: nil))
     }
@@ -382,6 +721,7 @@ private final class AccountRow: NSView {
         if actionRect.contains(convert(event.locationInWindow, from: nil)) { onClick() }
     }
     override func accessibilityPerformPress() -> Bool {
+        guard action != nil else { return false }
         onClick()
         return true
     }
@@ -425,7 +765,7 @@ private final class AccountRow: NSView {
         let hourly = weekly.offsetBy(dx: -22, dy: 0)
         ring(hourly.insetBy(dx: 1, dy: 1), used: five, color: calm)
         ring(weekly.insetBy(dx: 1, dy: 1), used: seven, color: calm)
-        Text.draw(five.map { "\(Int($0.rounded()))%" } ?? "—", Text.digits, .secondaryLabelColor,
+        Text.draw(five.map { "\(Int(display.value(forUsed: $0).rounded()))%" } ?? "—", Text.digits, .secondaryLabelColor,
                   in: CGRect(x: hourly.minX - 42, y: 8, width: 36, height: 15), align: .right)
     }
 
@@ -443,10 +783,12 @@ private final class AccountRow: NSView {
         track.lineWidth = 2
         NSColor.labelColor.withAlphaComponent(0.12).setStroke()
         track.stroke()
-        guard let used, used > 0 else { return }
+        guard let used else { return }
+        let shown = display.value(forUsed: used)
+        guard shown > 0 else { return }
         let arc = NSBezierPath()
         arc.appendArc(withCenter: CGPoint(x: rect.midX, y: rect.midY), radius: rect.width / 2,
-                      startAngle: -90, endAngle: -90 + 360 * used / 100)  // 视图是翻转的，顺时针
+                      startAngle: -90, endAngle: -90 + 360 * shown / 100)  // 视图是翻转的，顺时针
         arc.lineWidth = 2
         arc.lineCapStyle = .round
         meterColor(used, calm: color).setStroke()
@@ -467,6 +809,8 @@ final class HoverCard {
     let window = NSPanel(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel],
                          backing: .buffered, defer: true)
     private let quota = QuotaView(frame: CGRect(origin: .zero, size: size))
+    private let material = NSVisualEffectView(frame: CGRect(origin: .zero, size: size))
+    private var currentSize = size
     private var pending: Timer?
 
     init() {
@@ -477,7 +821,6 @@ final class HoverCard {
         window.isReleasedWhenClosed = false
         window.animationBehavior = .none
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let material = NSVisualEffectView(frame: quota.frame)
         material.material = .popover
         material.blendingMode = .behindWindow
         material.state = .active
@@ -487,10 +830,13 @@ final class HoverCard {
     }
 
     /// 第一次等一小会，免得鼠标路过就弹；已经开着时，换到别的账号立刻跟上
-    func present(_ limits: Limits, now: Date, beside row: NSView) {
+    func present(_ limits: Limits, display: QuotaDisplay = .used, now: Date, beside row: NSView) {
         pending?.invalidate()
         pending = nil
-        quota.update(limits, now: now)
+        currentSize = CGSize(width: Self.size.width, height: limits.extra != nil ? 181 : Self.size.height)
+        material.frame = CGRect(origin: .zero, size: currentSize)
+        quota.frame = CGRect(origin: .zero, size: currentSize)
+        quota.update(limits, display: display, now: now)
         if window.isVisible { return place(beside: row) }
         pending = .onMain(after: Self.delay) { [weak self, weak row] in
             if let row { self?.place(beside: row) }
@@ -508,12 +854,12 @@ final class HoverCard {
         guard let panel = row.superview, let host = row.window, let screen = host.screen else { return }
         window.setFrame(Self.frame(row: host.convertToScreen(row.convert(row.bounds, to: nil)),
                                    panel: host.convertToScreen(panel.convert(panel.bounds, to: nil)),
-                                   screen: screen.visibleFrame), display: true)
+                                   screen: screen.visibleFrame, size: currentSize), display: true)
         if window.parent == nil { host.addChildWindow(window, ordered: .above) }
     }
 
     /// 默认在面板右边，放不下换到左边；顶边对齐账号行，不超出屏幕
-    static func frame(row: CGRect, panel: CGRect, screen: CGRect) -> CGRect {
+    static func frame(row: CGRect, panel: CGRect, screen: CGRect, size: CGSize = HoverCard.size) -> CGRect {
         let gap: CGFloat = 10, margin: CGFloat = 8
         let right = panel.maxX + gap
         let x = right + size.width <= screen.maxX - margin ? right : panel.minX - gap - size.width
@@ -537,20 +883,25 @@ final class HoverCard {
 @MainActor
 private final class QuotaView: NSView {
     private var limits = Limits()
+    private var display: QuotaDisplay = .used
     private var now = Date()
 
     override var isFlipped: Bool { true }
 
-    func update(_ limits: Limits, now: Date) {
+    func update(_ limits: Limits, display: QuotaDisplay, now: Date) {
         self.limits = limits
+        self.display = display
         self.now = now
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let left = PanelView.inset, right = bounds.width - PanelView.inset
-        drawMeter(String(localized: "5 小时"), limits.fiveHour, y: 12, left: left, right: right, now: now)
-        drawMeter(String(localized: "7 天"), limits.sevenDay, y: 68, left: left, right: right, now: now)
+        drawMeter(String(localized: "5 小时"), limits.fiveHour, y: 12, left: left, right: right, display: display, now: now)
+        drawMeter(String(localized: "7 天"), limits.sevenDay, y: 68, left: left, right: right, display: display, now: now)
+        if let extra = limits.extra {
+            drawMeter("Claude / GPT", extra, y: 124, left: left, right: right, display: display, now: now)
+        }
     }
 }
 
@@ -560,6 +911,7 @@ private final class QuotaView: NSView {
 private final class Banner: NSView {
     static let height: CGFloat = 52
     var onConnect: () -> Void = {}
+    var tool: Tool = .claude { didSet { if tool != oldValue { needsDisplay = true } } }
     private var button: NSButton!
 
     override var isFlipped: Bool { true }
@@ -588,9 +940,13 @@ private final class Banner: NSView {
         NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 9, yRadius: 9).fill()
         let left = PanelView.bleed, width = bounds.width - button.frame.width - left * 3
-        Text.draw(String(localized: "接入 Claude Code"), Text.bodyStrong, .labelColor,
+        let title = tool == .codex ? String(localized: "接入终端") : String(localized: "接入 Claude Code")
+        let subtitle = tool == .codex
+            ? String(localized: "让已打开的终端跟随切换 Codex")
+            : String(localized: "同步额度，终端跟随切换")
+        Text.draw(title, Text.bodyStrong, .labelColor,
                   in: CGRect(x: left, y: 9, width: width, height: 17))
-        Text.draw(String(localized: "同步额度，终端跟随切换"), Text.caption, .secondaryLabelColor,
+        Text.draw(subtitle, Text.caption, .secondaryLabelColor,
                   in: CGRect(x: left, y: 27, width: width, height: 15))
     }
 }
@@ -655,6 +1011,7 @@ private final class Footer: NSView {
     static let height: CGFloat = 40
     var onAdd: () -> Void = {}
     var onMore: (NSButton) -> Void = { _ in }
+    var updateAvailable = false { didSet { (more as? HoverButton)?.showBadge = updateAvailable } }
     private var add: NSButton!
     private var more: NSButton!
 
@@ -683,6 +1040,11 @@ private final class Footer: NSView {
             .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))!
     }
 
+    func resetHover() {
+        (add as? HoverButton)?.resetHover()
+        (more as? HoverButton)?.resetHover()
+    }
+
     @objc private func addTapped() { onAdd() }
     @objc private func moreTapped() { onMore(more) }
 
@@ -702,6 +1064,7 @@ private final class Footer: NSView {
 @MainActor
 private final class HoverButton: NSButton {
     private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    var showBadge = false { didSet { if showBadge != oldValue { needsDisplay = true } } }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -711,6 +1074,7 @@ private final class HoverButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
+    func resetHover() { hovered = false }
 
     override func draw(_ dirtyRect: NSRect) {
         if hovered || isHighlighted {
@@ -718,6 +1082,10 @@ private final class HoverButton: NSButton {
             NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
         }
         super.draw(dirtyRect)
+        if showBadge {
+            NSColor.controlAccentColor.setFill()
+            NSBezierPath(ovalIn: CGRect(x: bounds.maxX - 7.5, y: 3, width: 5.5, height: 5.5)).fill()
+        }
     }
 }
 
@@ -738,12 +1106,25 @@ private enum Text {
     static let action = NSFont.systemFont(ofSize: 11, weight: .semibold)
     static let stat = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
 
-    static func draw(_ string: String, _ font: NSFont, _ color: NSColor, in rect: CGRect, align: NSTextAlignment = .left) {
+    private static let leftStyle = paragraph(.left)
+    private static let centerStyle = paragraph(.center)
+    private static let rightStyle = paragraph(.right)
+
+    private static func paragraph(_ align: NSTextAlignment) -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
         style.alignment = align
         style.lineBreakMode = .byTruncatingTail
         // 截断前系统默认会先收紧字距：悬停时邮箱从截断变成完整，字形会整体挪动
         style.allowsDefaultTighteningForTruncation = false
+        return style
+    }
+
+    static func draw(_ string: String, _ font: NSFont, _ color: NSColor, in rect: CGRect, align: NSTextAlignment = .left) {
+        let style = switch align {
+        case .center: centerStyle
+        case .right: rightStyle
+        default: leftStyle
+        }
         (string as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
                                   attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
     }

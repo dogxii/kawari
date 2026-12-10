@@ -25,17 +25,35 @@ extension Timer {
 /// 对系统的副作用。默认真的去做，测试中替换为记录用的替身。
 @MainActor
 protocol Effects: AnyObject {
-    /// 让之后从访达、程序坞打开的 App 也用这个账号；nil 表示主账号
-    func setEnvironment(_ dir: String?)
+    /// 设置任意环境变量（如 CLAUDE_CONFIG_DIR、CODEX_HOME）；nil 表示主账号
+    func setEnvironment(_ dir: String?, variable: String)
     /// 用默认终端运行 .command 脚本
     func open(_ script: URL)
     /// 登录用哪个浏览器（bundle id）；nil 表示系统默认浏览器
     var loginBrowser: String? { get }
+    /// AGY 钥匙串存储
+    var keychain: KeychainStore { get }
     /// 在后台删掉已经没有主人的文件
     func discard(_ items: [URL])
     /// 先退出该目录的登录（Claude Code 会删掉对应的钥匙串条目），成功了再把目录移到废纸篓。
     /// logout 为 false 时直接移走；回调目录是否已移走
     func remove(_ dir: URL, logout: Bool, then done: @escaping @MainActor @Sendable (Bool) -> Void)
+    /// 退出 Codex 登录并把目录移到废纸篓
+    func removeCodex(_ dir: URL, logout: Bool, then done: @escaping @MainActor @Sendable (Bool) -> Void)
+    /// 调用官方 `agy usage --json` 获取当前 AGY 账号的额度
+    func fetchAgyUsage(_ done: @escaping @MainActor @Sendable (Data?) -> Void)
+}
+
+extension Effects {
+    var keychain: KeychainStore { SystemKeychain() }
+
+    func removeCodex(_ dir: URL, logout: Bool, then done: @escaping @MainActor @Sendable (Bool) -> Void) {
+        remove(dir, logout: logout, then: done)
+    }
+
+    func fetchAgyUsage(_ done: @escaping @MainActor @Sendable (Data?) -> Void) {
+        done(nil)
+    }
 }
 
 @MainActor
@@ -43,8 +61,8 @@ final class SystemEffects: Effects {
     /// 按顺序执行，快速连切时最后一次选择一定最后生效
     private let launchctl = DispatchQueue(label: "kawari.launchctl")
 
-    func setEnvironment(_ dir: String?) {
-        let arguments = dir.map { ["setenv", "CLAUDE_CONFIG_DIR", $0] } ?? ["unsetenv", "CLAUDE_CONFIG_DIR"]
+    func setEnvironment(_ dir: String?, variable: String) {
+        let arguments = dir.map { ["setenv", variable, $0] } ?? ["unsetenv", variable]
         launchctl.async { Self.run("/bin/launchctl", arguments) }
     }
 
@@ -66,15 +84,64 @@ final class SystemEffects: Effects {
     }
 
     func remove(_ dir: URL, logout: Bool, then done: @escaping @MainActor @Sendable (Bool) -> Void) {
-        let claude = Claude.path
+        removeToolDir(dir, binary: ToolBinary.path(for: .claude), args: ["auth", "logout"], envVar: "CLAUDE_CONFIG_DIR",
+                      logout: logout, then: done)
+    }
+
+    func removeCodex(_ dir: URL, logout: Bool, then done: @escaping @MainActor @Sendable (Bool) -> Void) {
+        removeToolDir(dir, binary: ToolBinary.path(for: .codex), args: ["logout"], envVar: "CODEX_HOME",
+                      logout: logout, then: done)
+    }
+
+    func fetchAgyUsage(_ done: @escaping @MainActor @Sendable (Data?) -> Void) {
+        let agy = ToolBinary.path(for: .agy)
+        Task.detached(priority: .utility) {
+            guard let agy else { return await done(nil) }
+            let data = Self.capture(agy, ["usage", "--json"], timeout: 15)
+            await done(data)
+        }
+    }
+
+    nonisolated private static func capture(_ path: String, _ arguments: [String], timeout: TimeInterval) -> Data? {
+        let process = Process()
+        process.executableURL = URL(filePath: path)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        guard (try? process.run()) != nil else { return nil }
+        // 在后台边读边等，避免输出大于管道缓冲区造成死锁
+        final class Box: @unchecked Sendable { var data = Data() }
+        let box = Box()
+        let reader = DispatchQueue(label: "kawari.capture")
+        let readDone = DispatchSemaphore(value: 0)
+        reader.async {
+            box.data = pipe.fileHandleForReading.readDataToEndOfFile()
+            readDone.signal()
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            _ = done.wait(timeout: .now() + 2)
+            return nil
+        }
+        _ = readDone.wait(timeout: .now() + 2)
+        guard process.terminationReason == .exit, process.terminationStatus == 0, !box.data.isEmpty else { return nil }
+        return box.data
+    }
+
+    private func removeToolDir(_ dir: URL, binary: String?, args: [String], envVar: String, logout: Bool,
+                               then done: @escaping @MainActor @Sendable (Bool) -> Void) {
         Task.detached {
             if logout {
-                guard let claude else { return await done(false) }
-                // npm 装的 claude 需要同目录的 node；从访达打开的 App 的 PATH 里没有它
-                let bin = URL(filePath: claude).resolvingSymlinksInPath().deletingLastPathComponent().path
-                let path = [URL(filePath: claude).deletingLastPathComponent().path, bin, "/opt/homebrew/bin", "/usr/local/bin",
+                guard let binary else { return await done(false) }
+                // npm 装的工具需要同目录的 node；从访达打开的 App 的 PATH 里没有它
+                let bin = URL(filePath: binary).resolvingSymlinksInPath().deletingLastPathComponent().path
+                let path = [URL(filePath: binary).deletingLastPathComponent().path, bin, "/opt/homebrew/bin", "/usr/local/bin",
                             ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
-                let ok = Self.run(claude, ["auth", "logout"], environment: ["CLAUDE_CONFIG_DIR": dir.path, "PATH": path])
+                let ok = Self.run(binary, args, environment: [envVar: dir.path, "PATH": path], timeout: 30)
                 guard ok else { return await done(false) }
             }
             let recycled = (try? await NSWorkspace.shared.recycle([dir])) != nil
@@ -84,50 +151,101 @@ final class SystemEffects: Effects {
 
     /// 运行并等待结束，返回是否成功退出
     @discardableResult
-    nonisolated private static func run(_ path: String, _ arguments: [String], environment: [String: String] = [:]) -> Bool {
+    nonisolated private static func run(_ path: String, _ arguments: [String], environment: [String: String] = [:],
+                                        timeout: TimeInterval? = nil) -> Bool {
         let process = Process()
         process.executableURL = URL(filePath: path)
         process.arguments = arguments
         process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
         guard (try? process.run()) != nil else { return false }
-        process.waitUntilExit()
-        return process.terminationStatus == 0
+        if let timeout {
+            if done.wait(timeout: .now() + timeout) == .timedOut {
+                process.terminate()
+                _ = done.wait(timeout: .now() + 2)
+                return false
+            }
+        } else {
+            done.wait()
+        }
+        return process.terminationReason == .exit && process.terminationStatus == 0
     }
 }
 
-enum Claude {
-    /// 从访达打开的 App 拿不到 shell 的 PATH，按常见安装位置找
-    static let path: String? = {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return [
-            "\(home)/.local/bin/claude", "\(home)/.claude/local/claude", "/opt/homebrew/bin/claude",
-            "/usr/local/bin/claude", "\(home)/.npm-global/bin/claude", "\(home)/.bun/bin/claude",
-        ].first { FileManager.default.isExecutableFile(atPath: $0) }
-    }()
+enum ToolBinary {
+    /// 从访达打开的 App 拿不到 shell 的 PATH，每次按 PATH 与常见安装位置现查
+    static func path(for tool: Tool) -> String? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let name = tool.commandName
+        let fromEnv = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+            .split(separator: ":").map { "\($0)/\(name)" }
+        var candidates = fromEnv + [
+            "\(home)/.local/bin/\(name)",
+            "/opt/homebrew/bin/\(name)",
+            "/usr/local/bin/\(name)",
+            "\(home)/.npm-global/bin/\(name)",
+            "\(home)/.bun/bin/\(name)",
+            "\(home)/.volta/bin/\(name)",
+            "\(home)/.local/share/mise/shims/\(name)",
+            "\(home)/.asdf/shims/\(name)",
+            "\(home)/Library/pnpm/\(name)",
+            "\(home)/Library/Application Support/fnm/aliases/default/bin/\(name)",
+            "\(home)/.local/share/fnm/aliases/default/bin/\(name)",
+        ]
+        // nvm 按版本号降序找最新安装目录
+        let nvmRoot = URL(filePath: "\(home)/.nvm/versions/node")
+        if let versions = try? fm.contentsOfDirectory(atPath: nvmRoot.path) {
+            for version in versions.sorted(by: { $0.localizedStandardCompare($1) == .orderedDescending }) {
+                candidates.append("\(nvmRoot.path)/\(version)/bin/\(name)")
+            }
+        }
+        if tool == .claude {
+            candidates.insert("\(home)/.claude/local/claude", at: fromEnv.count + 1)
+        }
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
 
-    /// 命令行用：设好账号目录后按 PATH 换成 claude 进程；成功时不返回，失败返回 errno。主账号不设 CLAUDE_CONFIG_DIR
-    static func exec(_ dir: URL?, _ arguments: [String]) -> Int32 {
-        if let dir { setenv("CLAUDE_CONFIG_DIR", dir.path, 1) } else { unsetenv("CLAUDE_CONFIG_DIR") }
-        execvp("claude", (["claude"] + arguments).map { strdup($0) } + [nil])
+    /// 命令行用：设好账号目录后按 PATH 换成目标工具进程；成功时不返回，失败返回 errno
+    static func exec(_ tool: Tool, dir: URL?, arguments: [String]) -> Int32 {
+        if let envVar = tool.envVar {
+            if let dir { setenv(envVar, dir.path, 1) } else { unsetenv(envVar) }
+        }
+        let name = tool.commandName
+        execvp(name, ([name] + arguments).map { strdup($0) } + [nil])
         return errno
     }
 }
 
-/// 目录里有文件新增、改名或删除时回调（status line 写完用量会改名替换）
+/// 目录里有文件新增、改名或删除时回调（status line 写完用量会改名替换）；
+/// 目录本身被删除或改名时自动失效，调用方按 `isAlive` 重建监听
 @MainActor
 final class DirectoryWatch {
     private var source: DispatchSourceFileSystemObject?
+    var isAlive: Bool { source != nil }
 
     init?(_ url: URL, _ action: @escaping @MainActor () -> Void) {
         let fd = open(url.path, O_EVTONLY)
         guard fd >= 0 else { return nil }
-        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
-        source.setEventHandler { MainActor.assumeIsolated(action) }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .delete, .rename], queue: .main)
+        self.source = source
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let source = self.source else { return }
+                if !source.data.intersection([.delete, .rename]).isEmpty {
+                    source.cancel()
+                    self.source = nil
+                }
+                action()
+            }
+        }
         source.setCancelHandler { close(fd) }
         source.resume()
-        self.source = source
     }
 
     deinit { source?.cancel() }
@@ -269,7 +387,7 @@ enum Language {
     private static func relaunch() {
         let task = Process()
         task.executableURL = URL(filePath: "/bin/sh")
-        task.arguments = ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.1; done; /usr/bin/open \"$0\"",
+        task.arguments = ["-c", "i=0; while kill -0 \(getpid()) 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; /usr/bin/open \"$0\"",
                           Bundle.main.bundlePath]
         try? task.run()
         NSApp.terminate(nil)
