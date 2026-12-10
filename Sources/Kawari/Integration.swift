@@ -35,14 +35,22 @@ enum Hook {
     static let script = #"""
     #!/bin/sh
     # kawari：记下 Claude Code 交给 status line 的额度，再原样转给原来的 status line。
-    dir=${CLAUDE_CONFIG_DIR%/}
-    case $dir in "" | "$HOME/.claude") key=default ;; *) key=${dir##*/} ;; esac
+    dir=$CLAUDE_CONFIG_DIR
+    while [ "$dir" != "/" ] && [ "${dir%/}" != "$dir" ]; do dir=${dir%/}; done
+    case $dir in
+      "" | "$HOME/.claude") key=default ;;
+      "$HOME/.claude-accounts/"*)
+        rest=${dir#"$HOME/.claude-accounts/"}
+        case $rest in */* | "" | default) key= ;; *) key=$rest ;; esac
+        ;;
+      *) key= ;;
+    esac
     out=$HOME/.config/kawari/usage
-    tmp=$out/.$key.$$
+    tmp=$out/.${key:-tmp}.$$
     trap 'rm -f "$tmp" "$tmp.json"' EXIT
     trap 'exit 1' HUP INT TERM
     mkdir -p "$out" && cat > "$tmp" || exit 0
-    grep -q '"rate_limits"' "$tmp" && cp "$tmp" "$tmp.json" && mv -f "$tmp.json" "$out/$key.json"
+    [ -n "$key" ] && grep -q '"rate_limits"[[:space:]]*:[[:space:]]*{' "$tmp" && ln -f "$tmp" "$tmp.json" && mv -f "$tmp.json" "$out/$key.json"
     orig=$HOME/.config/kawari/statusline-original.sh
     [ -s "$orig" ] && sh "$orig" < "$tmp"
     exit 0
@@ -125,19 +133,25 @@ enum Zsh {
     /// read 是内建命令，多花的时间可以忽略
     static let snippet = """
     \(begin)
-    # 每条命令执行前跟随菜单栏里选中的 Claude 账号（由 kawari 管理，可整段删除）
+    # 每条命令执行前跟随菜单栏里选中的账号（由 kawari 管理，可整段删除）
     _kawari() {
-      [[ -r ~/.config/kawari/current ]] || return
-      local dir; read -r dir < ~/.config/kawari/current
-      if [[ -n $dir ]]; then export CLAUDE_CONFIG_DIR=$dir; else unset CLAUDE_CONFIG_DIR; fi
+      local dir
+      if [[ -r ~/.config/kawari/current ]]; then
+        IFS= read -r dir < ~/.config/kawari/current
+        if [[ -n $dir ]]; then export CLAUDE_CONFIG_DIR=$dir; else unset CLAUDE_CONFIG_DIR; fi
+      fi
+      if [[ -r ~/.config/kawari/current-codex ]]; then
+        IFS= read -r dir < ~/.config/kawari/current-codex
+        if [[ -n $dir ]]; then export CODEX_HOME=$dir; else unset CODEX_HOME; fi
+      fi
     }
-    preexec_functions+=(_kawari)
+    (( ${preexec_functions[(Ie)_kawari]} )) || preexec_functions+=(_kawari)
     _kawari
     \(end)
 
     """
 
-    static func installed(_ paths: Paths) -> Bool { (try? read(paths))?.contains(begin) ?? false }
+    static func installed(_ paths: Paths) -> Bool { (try? read(paths)).flatMap(block) != nil }
 
     /// 已接入时，把旧版本的片段换成当前版本
     static func upgrade(_ paths: Paths) {
@@ -147,7 +161,7 @@ enum Zsh {
 
     static func install(_ paths: Paths) throws {
         var text = try read(paths)
-        guard !text.contains(begin) else { return }
+        guard block(text) == nil else { return }
         if !text.isEmpty { text += text.hasSuffix("\n") ? "\n" : "\n\n" }
         try write(text + snippet, paths)
     }

@@ -4,11 +4,11 @@
 
 # kawari
 
-**替わり** — a menu bar switcher for Claude Code accounts
+**替わり** — a menu bar switcher for Claude Code, Codex & Antigravity accounts
 
 Light, open source, and zero heartburn.
 
-macOS 14+　·　under 1 MB　·　native AppKit　·　no network
+macOS 14+　·　under 1 MB　·　native AppKit　·　no background polling
 
 [![Release](https://img.shields.io/github/v/release/dogxii/kawari?style=flat-square&color=5856D6)](https://github.com/dogxii/kawari/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/dogxii/kawari/total?style=flat-square&color=5856D6)](https://github.com/dogxii/kawari/releases)
@@ -36,26 +36,34 @@ Then click **Connect** at the top of the panel to start syncing quota.
 Turn on **Command Line Tool** in the right-click menu, then use `kawari`, or the short name `kwr`, in a terminal:
 
 ```
-kwr                 List accounts and quotas
-kwr use B           Switch by letter, number, or email prefix
-kwr run B           Start claude with B in this terminal only; other arguments go to claude
-kwr status          Current account and 5-hour usage, for your prompt or tmux
+kwr [codex|agy]                 List accounts and quotas (default: Claude)
+kwr [codex|agy] use B           Switch by letter, number, or email prefix
+kwr [codex|agy] run B           Start claude / codex / agy with B; other arguments pass through
+kwr [codex|agy] status          Current account and 5-hour usage, for your prompt or tmux
 ```
 
 ## How it works
 
-Built on Claude Code’s own commands and configuration, no private APIs.
+Built on each tool’s own commands and configuration, no private APIs. Click the tool logo at the top-right of the panel to cycle between Claude Code, Codex, and Antigravity (right-click to pick directly).
 
-- **Accounts**: the primary account is `~/.claude`; every other account gets `~/.claude-accounts/<n>`. The official `CLAUDE_CONFIG_DIR` keeps sign-ins apart, and Keychain entries are per directory too. Sign-in runs `claude auth login`.
-- **Shared data**: apart from `.claude.json` and credentials, everything in a secondary account's directory is a symlink into `~/.claude`. Sessions, `--resume`, settings, skills and plugins are one copy; MCP servers sync from the primary account.
+- **Accounts**:
+  - **Claude Code**: primary is `~/.claude`; secondary accounts get `~/.claude-accounts/<n>` isolated via `CLAUDE_CONFIG_DIR`. Sign-in runs `claude auth login`.
+  - **Codex**: primary is `~/.codex`; secondary accounts get `~/.codex-accounts/<n>` isolated via `CODEX_HOME`, sharing `sessions` and `skills`. Sign-in runs `codex login`.
+  - **Antigravity (AGY)**: snapshots are kept locally in `~/Library/Application Support/kawari/agy/` (`0700` dir / `0600` file). Switching updates the official Keychain slot (`gemini/antigravity`) via `/usr/bin/security` with email-guarded slot matching.
+- **Shared data**: apart from account config and credentials, everything in Claude / Codex secondary directories is symlinked to the primary directory so sessions, `--resume`, settings, skills and plugins remain one copy; Claude MCP servers sync from primary.
 - **Browser for sign-in** (optional, follows the system by default): pick Chrome or Edge in the menu and kawari sets `BROWSER` inside the sign-in script only, so the official sign-in page opens in a data directory reserved for that account (`~/Library/Application Support/kawari/Browsers/`). You complete sign-in yourself and the browser keeps its own session; kawari doesn’t read cookies or tokens and automates nothing.
   - It makes signing in again easier. It doesn’t make sign-outs less frequent.
   - `/login` inside a session doesn’t go through kawari and still uses your default browser.
   - The official docs only mention `BROWSER` for WSL2, so this may change; if the browser doesn’t open, the terminal still shows a sign-in link you can copy.
   - Browsers managed by enterprise policy may not use the separate directory.
-- **Switching**: the selected directory is written to `~/.config/kawari/current`. A short snippet in `~/.zshrc` reads it before each command, so open terminals follow along; `launchctl setenv` covers apps opened afterwards, such as VS Code. Running sessions are left alone.
-- **Quota**: Claude Code hands the official `rate_limits` to the status line. kawari keeps a copy in `~/.config/kawari/usage/` and passes the input on to your original status line unchanged. Idle accounts show as reset once their reset time passes.
-- **Tokens**: the last 14 days of transcripts under `~/.claude/projects` are read incrementally, cache reads and writes included (same totals as ccusage).
+- **Switching**: the selected directory is written to `~/.config/kawari/current` (`current-codex` for Codex). A short snippet in `~/.zshrc` reads it before each command, so open terminals follow along; `launchctl setenv` covers apps opened afterwards, such as VS Code. Running sessions are left alone.
+- **Quota & refresh**:
+  - **Claude Code**: official `rate_limits` are captured via the status line hook into `~/.config/kawari/usage/` and forwarded unchanged.
+  - **Codex**: scans `~/.codex/sessions/` locally on panel open for the latest `rate_limits` and 14-day tokens — no network calls.
+  - **Antigravity**: queries `agy usage --json` on demand to show both Gemini and Claude / GPT limits; configurable auto-refresh interval (`2 / 5 / 15 / 30 min` or `Manual Only`), with zero background timers.
+  - **Quota Display** lets you choose **Used** or **Remaining** across the menu bar ring, panel, hover card, and CLI.
+- **Tokens**: the last 14 days of transcripts under `~/.claude/projects` and `~/.codex/sessions` are read incrementally, cache reads and writes included.
+- **Updates**: lazy check at most once every 7 days on panel open using a single non-redirect `HEAD` request to GitHub `/releases/latest` (no cookies, no body), plus manual check in the menu.
 
 **Connect Claude Code** only touches `statusLine` in `~/.claude/settings.json` and a marked block in `~/.zshrc`. Turning it off in the menu restores both.
 

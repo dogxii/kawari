@@ -1,9 +1,16 @@
 // 用临时家目录里的假账号渲染面板，用于检查 UI 退化。由 scripts/snapshot.sh 调用。
 import AppKit
 
+struct NullKeychain: KeychainStore {
+    func read(service: String, account: String) -> Data? { nil }
+    func write(_ data: Data, service: String, account: String) -> Bool { true }
+    func delete(service: String, account: String) -> Bool { true }
+}
+
 @MainActor
 final class Quiet: Effects {
-    func setEnvironment(_ dir: String?) {}
+    let keychain: KeychainStore = NullKeychain()
+    func setEnvironment(_ dir: String?, variable: String) {}
     func open(_ script: URL) {}
     var loginBrowser: String? { nil }
     func discard(_ items: [URL]) {}

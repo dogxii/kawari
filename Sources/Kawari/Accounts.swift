@@ -13,9 +13,18 @@ struct Paths: Sendable {
     var projects: URL { primary.appending(path: "projects") }
     /// 其余账号各占一个目录，按官方的 CLAUDE_CONFIG_DIR 方式隔离登录
     var accounts: URL { home.appending(path: ".claude-accounts") }
+    /// Codex 主目录与多账号目录（按官方 CODEX_HOME 隔离 auth.json，共用 sessions 与设置）
+    var codexPrimary: URL { home.appending(path: ".codex") }
+    var codexSessions: URL { codexPrimary.appending(path: "sessions") }
+    var codexAccounts: URL { home.appending(path: ".codex-accounts") }
+    /// AGY（Antigravity）本地目录与非敏感账号元信息（凭证快照存在 Application Support/kawari/agy）
+    var agyHome: URL { home.appending(path: ".gemini/antigravity-cli") }
+    var agyAccounts: URL { support.appending(path: "agy") }
     /// 终端与 status line 也要读写，所以放在点目录而不是 Application Support
     var support: URL { home.appending(path: ".config/kawari") }
     var current: URL { support.appending(path: "current") }
+    var codexCurrent: URL { support.appending(path: "current-codex") }
+    var agyCurrent: URL { support.appending(path: "current-agy") }
     var usage: URL { support.appending(path: "usage") }
     var hook: URL { support.appending(path: "statusline.sh") }
     var originalStatusLine: URL { support.appending(path: "statusline-original.sh") }
@@ -25,8 +34,30 @@ struct Paths: Sendable {
     func browserOpener(_ key: String) -> URL { support.appending(path: "login-\(key).browser") }
     /// 里面有浏览器的 Cookie，不放 ~/.config，免得跟着 dotfiles 同步出去
     var browsers: URL { home.appending(path: "Library/Application Support/kawari/Browsers") }
+    /// AGY 账号凭证快照（0700 目录 / 0600 文件），同样不放 ~/.config，避免 dotfiles 同步及 ad-hoc 签名升级后反复弹钥匙串授权
+    var agyVault: URL { home.appending(path: "Library/Application Support/kawari/agy") }
     func browserData(_ bundleID: String, _ key: String) -> URL { browsers.appending(path: bundleID).appending(path: key) }
     var zshrc: URL { home.appending(path: ".zshrc") }
+
+    func current(for tool: Tool) -> URL {
+        switch tool {
+        case .claude: current
+        case .codex: codexCurrent
+        case .agy: agyCurrent
+        }
+    }
+
+    func usageFile(for tool: Tool, key: String) -> URL {
+        usage.appending(path: "\(tool.scopedKey(key)).json")
+    }
+
+    func loginScript(for tool: Tool, key: String) -> URL {
+        loginScript(tool.scopedKey(key))
+    }
+
+    func browserOpener(for tool: Tool, key: String) -> URL {
+        browserOpener(tool.scopedKey(key))
+    }
 }
 
 struct Account: Equatable, Sendable {
@@ -39,17 +70,22 @@ struct Account: Equatable, Sendable {
     var email: String?
     var plan: String?
 
-    var isPrimary: Bool { dir == nil }
+    var isPrimary: Bool { key == Self.primaryKey }
     var signedIn: Bool { email != nil }
 
     func config(_ paths: Paths) -> URL { dir?.appending(path: ".claude.json") ?? paths.primaryConfig }
+
+    func codexAuth(_ paths: Paths) -> URL { (dir ?? paths.codexPrimary).appending(path: "auth.json") }
 }
 
 /// 从 .claude.json 的 oauthAccount 读出账号身份。这是 Claude Code 自己写的文件，只读不改。
 enum Profile {
     static func read(_ url: URL) -> (email: String, plan: String?)? {
-        guard let json = JSONFile.read(url),
-              let oauth = json["oauthAccount"] as? [String: Any],
+        JSONFile.read(url).flatMap(parse)
+    }
+
+    static func parse(_ json: [String: Any]) -> (email: String, plan: String?)? {
+        guard let oauth = json["oauthAccount"] as? [String: Any],
               let email = oauth["emailAddress"] as? String
         else { return nil }
         return (email, plan(oauth))
@@ -94,9 +130,10 @@ enum Sharing {
     }
 
     /// 补齐缺少的链接。已存在的条目（哪怕是副账号自己的文件）一律不动。
-    static func link(_ dir: URL, to primary: URL) throws {
+    static func link(_ dir: URL, to primary: URL, skipping: (String) -> Bool = isPrivate) throws {
         let fm = FileManager.default
-        for name in try fm.contentsOfDirectory(atPath: primary.path) where !isPrivate(name) {
+        guard fm.fileExists(atPath: primary.path) else { return }
+        for name in try fm.contentsOfDirectory(atPath: primary.path) where !skipping(name) {
             let target = dir.appending(path: name)
             if (try? target.checkResourceIsReachable()) == true || isSymlink(target) { continue }
             try fm.createSymbolicLink(at: target, withDestinationURL: primary.appending(path: name))
@@ -119,15 +156,24 @@ enum Sharing {
 
     /// 之后主账号新增或改动的 MCP 服务器同步给副账号（单向，以主账号为准）。
     /// 这个文件 Claude Code 也在写：写之前确认读出后没被改过，改过就留到下次再同步
-    static func syncMCP(_ servers: [String: Any], to config: URL) {
-        let modified = { try? config.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
-        let before = modified()
-        guard var target = JSONFile.read(config) else { return }
+    static func syncMCP(_ servers: [String: Any], to config: URL, loaded: (json: [String: Any], stamp: FileStamp)? = nil) {
+        let before = loaded?.stamp ?? FileStamp.of(config)
+        guard var target = loaded?.json ?? JSONFile.read(config) else { return }
         let existing = target["mcpServers"] as? [String: Any] ?? [:]
         guard !NSDictionary(dictionary: servers).isEqual(to: existing) else { return }
         target["mcpServers"] = servers
-        guard modified() == before else { return }
+        guard let before, FileStamp.of(config) == before else { return }
         try? JSONFile.write(target, to: config)
+    }
+
+    /// 按与账号列表相同的顺序列出副账号目录名
+    static func secondaryDirs(in accounts: URL, excluding: Set<String> = []) -> [URL] {
+        let dirs = (try? FileManager.default.contentsOfDirectory(
+            at: accounts, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)) ?? []
+        return dirs
+            .filter { $0.lastPathComponent != Account.primaryKey && !excluding.contains($0.lastPathComponent) }
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
     /// reserved 是目录已经不在、但编号还不能复用的账号
@@ -138,6 +184,20 @@ enum Sharing {
     }
 }
 
+/// 直接走 stat，绕开 URL.resourceValues 缓存；同时覆盖原子替换（inode 变化）与纳秒级修改时间
+struct FileStamp: Equatable, Sendable {
+    var inode: UInt64
+    var sec: Int
+    var nsec: Int
+    var size: Int64
+
+    static func of(_ url: URL) -> FileStamp? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return FileStamp(inode: st.st_ino, sec: st.st_mtimespec.tv_sec, nsec: st.st_mtimespec.tv_nsec, size: st.st_size)
+    }
+}
+
 enum JSONFile {
     static func read(_ url: URL) -> [String: Any]? {
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -145,11 +205,21 @@ enum JSONFile {
     }
 
     /// 原子写入；目标若是软链接（比如 dotfiles 管理的），写到它指向的真实文件
-    static func write(_ json: [String: Any], to url: URL) throws {
+    static func write(_ json: [String: Any], to url: URL, permissions: Int? = nil) throws {
         var data = try JSONSerialization.data(
             withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         data.append(0x0A)
-        try data.write(to: url.resolvingSymlinksInPath(), options: .atomic)
+        let target = url.resolvingSymlinksInPath()
+        if let permissions, !FileManager.default.fileExists(atPath: target.path) {
+            guard FileManager.default.createFile(atPath: target.path, contents: data, attributes: [.posixPermissions: permissions]) else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: target.path])
+            }
+            return
+        }
+        try data.write(to: target, options: .atomic)
+        if let permissions {
+            try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: target.path)
+        }
     }
 }
 
