@@ -251,7 +251,7 @@ final class AgyLedger: @unchecked Sendable {
     }
 
     private func collect(now: Date) -> Ledger.Totals {
-        let cutoff = calendar.date(byAdding: .day, value: 1 - Ledger.days, to: calendar.startOfDay(for: now))!
+        let cutoff = StatsRange.fourteenDays.cutoff(now: now, calendar: calendar)
         let files = AgyTranscript.files(in: roots, modifiedAfter: cutoff)
         let activePaths = Set(files.map(\.url.path))
         cache = cache.filter { activePaths.contains($0.key) }
@@ -311,7 +311,7 @@ final class StatsStore: @unchecked Sendable {
     }
 
     private func collect(now: Date) -> [RequestRecord] {
-        let cutoff = calendar.date(byAdding: .day, value: 1 - Ledger.days, to: calendar.startOfDay(for: now))!
+        let cutoff = StatsRange.fourteenDays.cutoff(now: now, calendar: calendar)
         var activeKeys = Set<String>()
 
         // 1. Claude Code (~/.claude/projects)
@@ -444,6 +444,12 @@ private enum LineReader {
         guard let base = slice.baseAddress, !slice.isEmpty else { return false }
         return memmem(base, slice.count, needle, needle.count) != nil
     }
+
+    static func jsonObject(in slice: UnsafeBufferPointer<UInt8>) -> [String: Any]? {
+        guard let base = slice.baseAddress, !slice.isEmpty else { return nil }
+        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: slice.count, deallocator: .none)
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
 }
 
 // MARK: - Claude Code 请求明细与测速解析
@@ -510,11 +516,7 @@ enum ClaudeRequestParser {
 
             guard type == "assistant",
                   LineReader.contains(needleUsage, in: line),
-                  let base = line.baseAddress
-            else { return }
-
-            let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: line.count, deallocator: .none)
-            guard let entry = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let entry = LineReader.jsonObject(in: line),
                   let message = entry["message"] as? [String: Any],
                   let usage = message["usage"] as? [String: Any],
                   let msgID = (message["id"] as? String) ?? (entry["uuid"] as? String)
@@ -656,13 +658,10 @@ enum CodexRequestParser {
             case "turn_context":
                 lastBoundaryMs = max(lastBoundaryMs ?? .min, timestampMs)
             case "token_usage_record":
-                if let base = line.baseAddress {
-                    let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: line.count, deallocator: .none)
-                    if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                       let payload = obj["payload"] as? [String: Any],
-                       let usage = payload["usage"] as? [String: Any] {
-                        usageRecord = (timestampMs, CodexRequestParser.parseCumulative(usage))
-                    }
+                if let obj = LineReader.jsonObject(in: line),
+                   let payload = obj["payload"] as? [String: Any],
+                   let usage = payload["usage"] as? [String: Any] {
+                    usageRecord = (timestampMs, CodexRequestParser.parseCumulative(usage))
                 }
             case "response_item":
                 guard let payloadType else { return }
@@ -687,13 +686,10 @@ enum CodexRequestParser {
                 } else if payloadType == "item_completed",
                           let itemType = LineReader.stringField(keyType, in: subSlice(payloadHead, after: keyItem)),
                           itemType == "Reasoning" || itemType == "AgentMessage",
-                          let base = line.baseAddress {
-                    let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: line.count, deallocator: .none)
-                    if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                       let payload = obj["payload"] as? [String: Any],
-                       let started = (payload["started_at_ms"] as? NSNumber)?.int64Value {
-                        firstOutputMs = firstOutputMs.map { min($0, started) } ?? started
-                    }
+                          let obj = LineReader.jsonObject(in: line),
+                          let payload = obj["payload"] as? [String: Any],
+                          let started = (payload["started_at_ms"] as? NSNumber)?.int64Value {
+                    firstOutputMs = firstOutputMs.map { min($0, started) } ?? started
                 }
             default:
                 break
@@ -757,8 +753,7 @@ enum CodexRequestParser {
             let tsMs = tsText.flatMap(ISO8601.parseMillis)
 
             if envType == "turn_context" || (envType == "event_msg" && payloadType == "thread_settings_applied") {
-                let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: line.count, deallocator: .none)
-                if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                if let obj = LineReader.jsonObject(in: line),
                    let payload = obj["payload"] as? [String: Any],
                    let model = (payload["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !model.isEmpty {
@@ -767,8 +762,7 @@ enum CodexRequestParser {
             }
 
             if envType == "event_msg" && payloadType == "token_count" {
-                let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: line.count, deallocator: .none)
-                guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                guard let obj = LineReader.jsonObject(in: line),
                       let payload = obj["payload"] as? [String: Any],
                       let info = payload["info"] as? [String: Any],
                       let totalDict = info["total_token_usage"] as? [String: Any]
@@ -859,9 +853,7 @@ enum AgyTranscript {
     static func parse(_ url: URL, sessionID: String, cutoff: Date, includeNativeTiming: Bool) -> [RequestRecord] {
         var byStep: [Int: [String: Any]] = [:]
         LineReader.forEachLine(in: url) { line in
-            guard !line.isEmpty, let base = line.baseAddress else { return }
-            let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: line.count, deallocator: .none)
-            guard let row = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            guard let row = LineReader.jsonObject(in: line),
                   let step = (row["step_index"] as? NSNumber)?.intValue
             else { return }
             byStep[step] = row
@@ -1073,7 +1065,16 @@ enum AgyNativeTiming {
         case "gemini-flash-worker-agy": "gemini-4-hydrogen"
         default: baseModel
         }
-        let chosen = [tieredModel, mappedBase]
+        let filteredTiered = tieredModel.flatMap { raw -> String? in
+            let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if mappedBase != baseModel,
+               lowered == "gemini-flash" || lowered == "gemini flash"
+                || lowered.hasPrefix("gemini-pro-orchestrator") || lowered == "gemini-flash-worker-agy" {
+                return nil
+            }
+            return raw
+        }
+        let chosen = [filteredTiered, mappedBase]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty && $0.lowercased() != "unknown" }
 

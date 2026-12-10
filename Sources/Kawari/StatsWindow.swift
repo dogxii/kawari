@@ -27,6 +27,7 @@ final class StatsWindowController: NSWindowController, NSTableViewDataSource, NS
     private let clock: () -> Date
     private var allRecords: [RequestRecord] = []
     private var filteredRecords: [RequestRecord] = []
+    private var startOfToday = Date.distantPast
     private var toolFilter: Tool?
     private var range: StatsRange = .sevenDays
     private var loading = false
@@ -271,6 +272,7 @@ final class StatsWindowController: NSWindowController, NSTableViewDataSource, NS
 
     private func applyFilter() {
         let now = clock()
+        startOfToday = Calendar.current.startOfDay(for: now)
         let cutoff = range.cutoff(now: now)
         let matching = allRecords.filter { r in
             r.timestamp >= cutoff && (toolFilter == nil || r.tool == toolFilter)
@@ -308,8 +310,7 @@ final class StatsWindowController: NSWindowController, NSTableViewDataSource, NS
             return v
         }()
         let record = filteredRecords[row]
-        let now = clock()
-        let isToday = Calendar.current.isDate(record.timestamp, inSameDayAs: now)
+        let isToday = record.timestamp >= startOfToday
         let timeText = (isToday ? Self.timeTodayFormatter : Self.timeOtherFormatter).string(from: record.timestamp)
         let fullTime = Self.fullTimeFormatter.string(from: record.timestamp)
         view.update(record: record, timeText: timeText, fullTime: fullTime, showSeparator: row < filteredRecords.count - 1)
@@ -324,6 +325,26 @@ private enum StatsPalette {
     static let emerald = NSColor(srgbRed: 0.165, green: 0.722, blue: 0.455, alpha: 1)  // #2AB874
     static let amber = NSColor(srgbRed: 0.925, green: 0.608, blue: 0.196, alpha: 1)    // #EC9B32
     static let coral = NSColor(srgbRed: 0.882, green: 0.435, blue: 0.365, alpha: 1)    // #E16F5D
+
+    static let heroNum = NSFont.monospacedDigitSystemFont(ofSize: 30, weight: .semibold)
+    static let bigNum = NSFont.monospacedDigitSystemFont(ofSize: 25, weight: .semibold)
+    static let medNum = NSFont.monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
+    static let rowTitle = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    static let labelMed = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+    static let labelSmall = NSFont.systemFont(ofSize: 11, weight: .medium)
+    static let caption = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+    static let micro = NSFont.systemFont(ofSize: 10, weight: .regular)
+    static let microBold = NSFont.systemFont(ofSize: 10, weight: .semibold)
+    static let mono11 = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    static let mono11Med = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    static let mono115 = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+    static let mono105 = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+    static let mono105Med = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+    static let tickFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+
+    static var isDark: Bool {
+        NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
 
     static func speedColor(_ tps: Double) -> NSColor {
         if tps >= 80 { return emerald }
@@ -379,10 +400,10 @@ private enum StatsPalette {
     static func drawCardBackground(in bounds: CGRect, radius: CGFloat = 13) {
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.42 : 0.72).setFill()
+        let dark = isDark
+        NSColor.controlBackgroundColor.withAlphaComponent(dark ? 0.42 : 0.72).setFill()
         path.fill()
-        NSColor.labelColor.withAlphaComponent(isDark ? 0.10 : 0.08).setStroke()
+        NSColor.labelColor.withAlphaComponent(dark ? 0.10 : 0.08).setStroke()
         path.lineWidth = 1
         path.stroke()
     }
@@ -415,7 +436,7 @@ private final class CountBadgeView: NSView {
             }
         }
     }
-    private let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+    private let font = StatsPalette.mono105Med
 
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize {
@@ -449,7 +470,7 @@ private final class PillSwitch: NSView {
     var onSelect: (Int) -> Void = { _ in }
 
     private var hoveredIndex: Int? { didSet { if hoveredIndex != oldValue { needsDisplay = true } } }
-    private let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+    private let font = StatsPalette.labelMed
 
     override var isFlipped: Bool { true }
 
@@ -493,8 +514,8 @@ private final class PillSwitch: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        NSColor.labelColor.withAlphaComponent(isDark ? 0.08 : 0.06).setFill()
+        let dark = StatsPalette.isDark
+        NSColor.labelColor.withAlphaComponent(dark ? 0.08 : 0.06).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
 
         var x: CGFloat = 3
@@ -505,9 +526,9 @@ private final class PillSwitch: NSView {
                 let shadow = NSShadow()
                 shadow.shadowOffset = NSSize(width: 0, height: -0.5)
                 shadow.shadowBlurRadius = 2.5
-                shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.35 : 0.12)
+                shadow.shadowColor = NSColor.black.withAlphaComponent(dark ? 0.35 : 0.12)
                 shadow.set()
-                (isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.controlBackgroundColor).setFill()
+                (dark ? NSColor.white.withAlphaComponent(0.16) : NSColor.controlBackgroundColor).setFill()
                 NSBezierPath(roundedRect: seg, xRadius: 6, yRadius: 6).fill()
                 NSGraphicsContext.restoreGraphicsState()
             } else if i == hoveredIndex {
@@ -557,8 +578,7 @@ private final class CircleIconButton: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let bgAlpha: CGFloat = pressed ? 0.14 : hovered ? 0.11 : (isDark ? 0.08 : 0.06)
+        let bgAlpha: CGFloat = pressed ? 0.14 : hovered ? 0.11 : (StatsPalette.isDark ? 0.08 : 0.06)
         NSColor.labelColor.withAlphaComponent(bgAlpha).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
 
@@ -624,34 +644,34 @@ private final class HeroTokenCard: NSView {
         let left: CGFloat = 16, right = bounds.width - 16
 
         // 顶部小标题 & 悬停时段实时提示
-        StatsPalette.draw(String(localized: "总 Token"), NSFont.systemFont(ofSize: 11.5, weight: .medium),
+        StatsPalette.draw(String(localized: "总 Token"), StatsPalette.labelMed,
                           .secondaryLabelColor, in: CGRect(x: left, y: 13, width: 120, height: 15))
         if let idx = hoveredBucket, buckets.indices.contains(idx) {
             let b = buckets[idx]
             let tip = "\(b.label) · \(Format.tokens(b.tokens)) · \(String(localized: "\(b.requests) 次"))"
-            StatsPalette.draw(tip, NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium), accent,
+            StatsPalette.draw(tip, StatsPalette.mono11Med, accent,
                               in: CGRect(x: left + 90, y: 13, width: right - left - 90, height: 15), align: .right)
         } else {
             let reqText = String(localized: "共 \(summary.requests) 次请求")
-            StatsPalette.draw(reqText, NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular), .tertiaryLabelColor,
+            StatsPalette.draw(reqText, StatsPalette.mono11, .tertiaryLabelColor,
                               in: CGRect(x: left + 90, y: 13, width: right - left - 90, height: 15), align: .right)
         }
 
         // 大号主数字 + 缓存命中徽章
         let heroText = Format.tokens(summary.totalTokens)
-        let heroFont = NSFont.monospacedDigitSystemFont(ofSize: 30, weight: .semibold)
-        StatsPalette.draw(heroText, heroFont, .labelColor, in: CGRect(x: left, y: 31, width: 180, height: 36))
+        let heroW = StatsPalette.width(heroText, StatsPalette.heroNum)
+        StatsPalette.draw(heroText, StatsPalette.heroNum, .labelColor, in: CGRect(x: left, y: 31, width: heroW + 4, height: 36))
 
-        // 右侧输入/输出/缓存拆解
-        let legendX = min(left + StatsPalette.width(heroText, heroFont) + 18, right - 180)
-        let legendW = max(right - legendX, 120)
+        // 右侧输入/输出/缓存拆解（永不与左侧大号数字重叠）
+        let legendX = left + heroW + 14
+        let legendW = max(right - legendX, 80)
         let ioDetail = String(localized: "输入 \(Format.tokens(summary.inputTokens)) · 输出 \(Format.tokens(summary.outputTokens))")
-        StatsPalette.draw(ioDetail, NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular), .secondaryLabelColor,
+        StatsPalette.draw(ioDetail, StatsPalette.mono11, .secondaryLabelColor,
                           in: CGRect(x: legendX, y: 37, width: legendW, height: 15), align: .right)
         let cacheDetail = summary.cacheHitRate != nil
             ? String(localized: "缓存命中 \(Format.hitRate(summary.cacheHitRate))（\(Format.tokens(summary.cacheReadTokens))）")
             : String(localized: "无缓存读取")
-        StatsPalette.draw(cacheDetail, NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+        StatsPalette.draw(cacheDetail, StatsPalette.mono11Med,
                           summary.cacheHitRate != nil ? StatsPalette.emerald : .tertiaryLabelColor,
                           in: CGRect(x: legendX, y: 53, width: legendW, height: 15), align: .right)
 
@@ -661,19 +681,22 @@ private final class HeroTokenCard: NSView {
         NSBezierPath(roundedRect: barRect, xRadius: 2.5, yRadius: 2.5).fill()
         if summary.totalTokens > 0 {
             let total = CGFloat(summary.totalTokens)
-            let segments: [(CGFloat, NSColor)] = [
+            let activeSegments: [(CGFloat, NSColor)] = [
                 (CGFloat(summary.cacheReadTokens) / total, StatsPalette.emerald.withAlphaComponent(0.85)),
                 (CGFloat(summary.inputTokens + summary.cacheWriteTokens) / total, accent.withAlphaComponent(0.85)),
                 (CGFloat(summary.outputTokens) / total, StatsPalette.coral.withAlphaComponent(0.9)),
-            ]
+            ].filter { $0.0 > 0 }
+            let segGap: CGFloat = 1.5
+            let minSeg: CGFloat = 3
+            let usable = max(barRect.width - segGap * CGFloat(max(activeSegments.count - 1, 0)) - minSeg * CGFloat(activeSegments.count), 0)
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(roundedRect: barRect, xRadius: 2.5, yRadius: 2.5).addClip()
             var sx = barRect.minX
-            for (ratio, color) in segments where ratio > 0 {
-                let sw = max(barRect.width * ratio, 2)
+            for (ratio, color) in activeSegments {
+                let sw = minSeg + usable * ratio
                 color.setFill()
                 CGRect(x: sx, y: barRect.minY, width: sw, height: barRect.height).fill()
-                sx += sw + 1.5
+                sx += sw + segGap
             }
             NSGraphicsContext.restoreGraphicsState()
         }
@@ -722,7 +745,6 @@ private final class HeroTokenCard: NSView {
         let tickIndices: [Int] = count == 24 ? [0, 6, 12, 18, 23]
             : count == 7 ? [0, 3, 6]
             : [0, 4, 9, 13]
-        let tickFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
         for idx in tickIndices where buckets.indices.contains(idx) {
             let cx = rect.minX + (CGFloat(idx) + 0.5) * slot
             let align: NSTextAlignment = idx == 0 ? .left : (idx == count - 1 ? .right : .center)
@@ -731,7 +753,7 @@ private final class HeroTokenCard: NSView {
             case .right: rect.maxX - 44
             default: cx - 22
             }
-            StatsPalette.draw(buckets[idx].label, tickFont, .tertiaryLabelColor,
+            StatsPalette.draw(buckets[idx].label, StatsPalette.tickFont, .tertiaryLabelColor,
                               in: CGRect(x: tx, y: rect.maxY + 5, width: 44, height: 13), align: align)
         }
     }
@@ -760,15 +782,14 @@ private final class SpeedCard: NSView {
         // 左半：输出速度
         let leftX: CGFloat = 15
         let leftW = midX - leftX - 12
-        StatsPalette.draw(String(localized: "输出速度"), NSFont.systemFont(ofSize: 11, weight: .medium),
+        StatsPalette.draw(String(localized: "输出速度"), StatsPalette.labelSmall,
                           .secondaryLabelColor, in: CGRect(x: leftX, y: 12, width: leftW, height: 15))
         if let tps = summary.tokensPerSecond, tps.isFinite, tps > 0 {
             let numStr = tps >= 1 ? "\(Int(tps.rounded()))" : String(format: "%.1f", tps)
-            let numFont = NSFont.monospacedDigitSystemFont(ofSize: 25, weight: .semibold)
-            let numW = StatsPalette.width(numStr, numFont)
+            let numW = StatsPalette.width(numStr, StatsPalette.bigNum)
             let color = StatsPalette.speedColor(tps)
-            StatsPalette.draw(numStr, numFont, .labelColor, in: CGRect(x: leftX, y: 31, width: numW + 2, height: 30))
-            StatsPalette.draw("tok/s", NSFont.systemFont(ofSize: 11.5, weight: .medium), .secondaryLabelColor,
+            StatsPalette.draw(numStr, StatsPalette.bigNum, .labelColor, in: CGRect(x: leftX, y: 31, width: numW + 2, height: 30))
+            StatsPalette.draw("tok/s", StatsPalette.labelMed, .secondaryLabelColor,
                               in: CGRect(x: leftX + numW + 4, y: 42, width: 44, height: 15))
 
             // 速度色阶条（0..150 tok/s）
@@ -781,40 +802,39 @@ private final class SpeedCard: NSView {
                          xRadius: 2, yRadius: 2).fill()
 
             StatsPalette.draw(String(localized: "基于 \(summary.speedSampleCount) 次有效回复"),
-                              NSFont.systemFont(ofSize: 10, weight: .regular), .tertiaryLabelColor,
+                              StatsPalette.micro, .tertiaryLabelColor,
                               in: CGRect(x: leftX, y: 77, width: leftW, height: 14))
         } else {
-            StatsPalette.draw("—", NSFont.monospacedDigitSystemFont(ofSize: 25, weight: .semibold),
+            StatsPalette.draw("—", StatsPalette.bigNum,
                               .tertiaryLabelColor, in: CGRect(x: leftX, y: 31, width: leftW, height: 30))
-            StatsPalette.draw(String(localized: "暂无测速样本"), NSFont.systemFont(ofSize: 10.5),
+            StatsPalette.draw(String(localized: "暂无测速样本"), StatsPalette.caption,
                               .tertiaryLabelColor, in: CGRect(x: leftX, y: 74, width: leftW, height: 14))
         }
 
         // 右半：首字时间 TTFT
         let rightX = midX + 14
         let rightW = bounds.width - rightX - 14
-        StatsPalette.draw(String(localized: "首字时间"), NSFont.systemFont(ofSize: 11, weight: .medium),
+        StatsPalette.draw(String(localized: "首字时间"), StatsPalette.labelSmall,
                           .secondaryLabelColor, in: CGRect(x: rightX, y: 12, width: rightW, height: 15))
         if let ttft = summary.medianFirstTokenMs, ttft > 0 {
-            let valFont = NSFont.monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
-            StatsPalette.draw(Format.durationMs(ttft), valFont, .labelColor,
+            StatsPalette.draw(Format.durationMs(ttft), StatsPalette.medNum, .labelColor,
                               in: CGRect(x: rightX, y: 31, width: rightW, height: 30))
             let badgeText = ttft < 1200 ? String(localized: "极快") : ttft < 3500 ? String(localized: "流畅") : String(localized: "偏慢")
             let badgeColor = StatsPalette.ttftColor(ttft)
-            let badgeW = StatsPalette.width(badgeText, NSFont.systemFont(ofSize: 10, weight: .semibold)) + 12
+            let badgeW = StatsPalette.width(badgeText, StatsPalette.microBold) + 12
             let pill = CGRect(x: rightX, y: 65, width: badgeW, height: 16)
             badgeColor.withAlphaComponent(0.15).setFill()
             NSBezierPath(roundedRect: pill, xRadius: 8, yRadius: 8).fill()
-            StatsPalette.draw(badgeText, NSFont.systemFont(ofSize: 10, weight: .semibold), badgeColor,
+            StatsPalette.draw(badgeText, StatsPalette.microBold, badgeColor,
                               in: CGRect(x: pill.minX, y: pill.minY + 1.5, width: pill.width, height: 13), align: .center)
 
             StatsPalette.draw(String(localized: "中位数（\(summary.firstTokenSampleCount) 次）"),
-                              NSFont.systemFont(ofSize: 10), .tertiaryLabelColor,
+                              StatsPalette.micro, .tertiaryLabelColor,
                               in: CGRect(x: pill.maxX + 6, y: 66.5, width: max(rightW - pill.width - 6, 30), height: 14))
         } else {
-            StatsPalette.draw("—", NSFont.monospacedDigitSystemFont(ofSize: 24, weight: .semibold),
+            StatsPalette.draw("—", StatsPalette.medNum,
                               .tertiaryLabelColor, in: CGRect(x: rightX, y: 31, width: rightW, height: 30))
-            StatsPalette.draw(String(localized: "暂无首字数据"), NSFont.systemFont(ofSize: 10.5),
+            StatsPalette.draw(String(localized: "暂无首字数据"), StatsPalette.caption,
                               .tertiaryLabelColor, in: CGRect(x: rightX, y: 74, width: rightW, height: 14))
         }
     }
@@ -838,19 +858,19 @@ private final class TopModelsCard: NSView {
     override func draw(_ dirtyRect: NSRect) {
         StatsPalette.drawCardBackground(in: bounds, radius: 13)
         let left: CGFloat = 15, right = bounds.width - 15
-        StatsPalette.draw(String(localized: "模型分布"), NSFont.systemFont(ofSize: 11, weight: .medium),
+        StatsPalette.draw(String(localized: "模型分布"), StatsPalette.labelSmall,
                           .secondaryLabelColor, in: CGRect(x: left, y: 11, width: 120, height: 15))
-        StatsPalette.draw(String(localized: "占比 · 速度"), NSFont.systemFont(ofSize: 10, weight: .regular),
+        StatsPalette.draw(String(localized: "占比 · 速度"), StatsPalette.micro,
                           .tertiaryLabelColor, in: CGRect(x: right - 100, y: 11.5, width: 100, height: 14), align: .right)
 
         guard !models.isEmpty else {
-            StatsPalette.draw(String(localized: "暂无模型记录"), NSFont.systemFont(ofSize: 11.5),
+            StatsPalette.draw(String(localized: "暂无模型记录"), StatsPalette.labelMed,
                               .tertiaryLabelColor, in: CGRect(x: left, y: 46, width: right - left, height: 16), align: .center)
             return
         }
 
-        let nameFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        let metaFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        let nameFont = StatsPalette.labelMed
+        let metaFont = StatsPalette.mono105
         let total = max(Double(totalTokens), 1)
 
         for (i, item) in models.enumerated() {
@@ -939,11 +959,11 @@ private final class RequestFeedRowView: NSView {
         let speedX = latencyX - gap - speedW
         let ttftX = speedX - gap - ttftW
 
-        let numFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        let numFont = StatsPalette.mono11Med
 
         // 耗时
         StatsPalette.draw(Format.durationMs(record.latencyMs),
-                          NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
+                          StatsPalette.mono115,
                           record.latencyMs == nil ? .tertiaryLabelColor : .secondaryLabelColor,
                           in: CGRect(x: latencyX, y: 15, width: latencyW, height: 16), align: .right)
 
@@ -977,8 +997,8 @@ private final class RequestFeedRowView: NSView {
         let textMaxW = max(ttftX - textX - 12, 100)
 
         let modelName = record.model.map(StatsPalette.shortModel) ?? record.tool.displayName
-        let modelFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        let modelFont = StatsPalette.rowTitle
+        let timeFont = StatsPalette.mono11
         let timeW = StatsPalette.width(timeText, timeFont)
         let modelW = min(StatsPalette.width(modelName, modelFont), max(textMaxW - timeW - 14, 60))
 
@@ -994,7 +1014,7 @@ private final class RequestFeedRowView: NSView {
                 detail += " (\(Format.hitRate(hit)))"
             }
         }
-        StatsPalette.draw(detail, NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular), .secondaryLabelColor,
+        StatsPalette.draw(detail, StatsPalette.mono11, .secondaryLabelColor,
                           in: CGRect(x: textX, y: 25, width: textMaxW, height: 14))
 
         // 行间微弱细线（避开左侧图标，像原生 macOS 列表）
