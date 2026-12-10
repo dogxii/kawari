@@ -33,19 +33,11 @@ struct RequestRecord: Equatable, Sendable {
         return Double(cacheReadTokens) / Double(cacheable)
     }
 
-    /// 纯生成时长（若已知首字时间则剔除首字等待，否则退回总耗时）
-    var generationMs: Int? {
-        guard let latencyMs, latencyMs >= Self.speedMinDurationMs else { return nil }
-        if let firstTokenMs, firstTokenMs > 0, latencyMs - firstTokenMs >= Self.speedMinDurationMs {
-            return latencyMs - firstTokenMs
-        }
-        return latencyMs
-    }
-
-    /// 满足速度统计条件的 (输出 token, 生成耗时 ms)
+    /// 满足速度统计条件的 (输出 token, 总耗时 ms)
+    /// 本地会话日志统一使用含首字等待的总耗时（与 cc-switch 本地估算口径一致），避免思考/预填充阶段被剔除导致速度虚高
     var speedSample: (output: Int, durationMs: Int)? {
         guard outputTokens >= Self.speedMinOutputTokens,
-              let ms = generationMs, ms >= Self.speedMinDurationMs
+              let ms = latencyMs, ms >= Self.speedMinDurationMs
         else { return nil }
         let tps = Double(outputTokens) / (Double(ms) / 1000)
         guard tps.isFinite, tps > 0, tps <= Self.speedMaxTPS else { return nil }
@@ -422,7 +414,90 @@ private enum LineReader {
         }
     }
 
-    /// 在字节切片里快速查找 `"key": "value"`（仅用于无转义短字段：type / uuid / parentUuid / timestamp / role）
+    /// 仅在 JSON 对象顶层（depth == 1）扫描无转义字符串字段，彻底避免被嵌套对象（如 message.type / content[].type）或工具输出正文误命中
+    static func topLevelStrings(_ wanted: Set<String>, in slice: UnsafeBufferPointer<UInt8>) -> [String: String] {
+        guard let base = slice.baseAddress, !slice.isEmpty else { return [:] }
+        let count = slice.count
+        var i = 0
+        @inline(__always) func skipWS() {
+            while i < count {
+                let c = base[i]
+                if c == 0x20 || c == 0x09 || c == 0x0D || c == 0x0A { i += 1 } else { break }
+            }
+        }
+        @inline(__always) func readRawString() -> (start: Int, end: Int, escaped: Bool)? {
+            guard i < count, base[i] == 0x22 else { return nil }
+            i += 1
+            let start = i
+            var escaped = false
+            while i < count {
+                let c = base[i]
+                if c == 0x5C { escaped = true; i += 2; continue }
+                if c == 0x22 { let end = i; i += 1; return (start, end, escaped) }
+                i += 1
+            }
+            return nil
+        }
+        @inline(__always) func skipValue() {
+            guard i < count else { return }
+            let c = base[i]
+            if c == 0x22 {
+                _ = readRawString()
+            } else if c == 0x7B || c == 0x5B {
+                var depth = 1
+                i += 1
+                while i < count, depth > 0 {
+                    let b = base[i]
+                    if b == 0x22 {
+                        _ = readRawString()
+                    } else if b == 0x7B || b == 0x5B {
+                        depth += 1; i += 1
+                    } else if b == 0x7D || b == 0x5D {
+                        depth -= 1; i += 1
+                    } else {
+                        i += 1
+                    }
+                }
+            } else {
+                while i < count {
+                    let b = base[i]
+                    if b == 0x2C || b == 0x7D || b == 0x5D || b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A { break }
+                    i += 1
+                }
+            }
+        }
+
+        skipWS()
+        guard i < count, base[i] == 0x7B else { return [:] }
+        i += 1
+
+        var result: [String: String] = [:]
+        while i < count {
+            skipWS()
+            guard i < count else { break }
+            if base[i] == 0x7D { break }
+            if base[i] == 0x2C { i += 1; continue }
+            guard let keySpan = readRawString() else { break }
+            skipWS()
+            guard i < count, base[i] == 0x3A else { break }
+            i += 1
+            skipWS()
+
+            let key = keySpan.escaped ? nil
+                : String(decoding: UnsafeBufferPointer(start: base + keySpan.start, count: keySpan.end - keySpan.start), as: UTF8.self)
+            if let key, wanted.contains(key), i < count, base[i] == 0x22 {
+                if let valSpan = readRawString(), !valSpan.escaped, valSpan.end > valSpan.start {
+                    result[key] = String(decoding: UnsafeBufferPointer(start: base + valSpan.start, count: valSpan.end - valSpan.start), as: UTF8.self)
+                    if result.count == wanted.count { break }
+                }
+            } else {
+                skipValue()
+            }
+        }
+        return result
+    }
+
+    /// 在字节切片里快速查找 `"key": "value"`（仅用于结构固定的短子切片，如 Codex 的 payload 行头）
     static func stringField(_ keyNeedle: [UInt8], in slice: UnsafeBufferPointer<UInt8>) -> String? {
         guard let base = slice.baseAddress, !slice.isEmpty,
               let hit = memmem(base, slice.count, keyNeedle, keyNeedle.count)
@@ -455,11 +530,7 @@ private enum LineReader {
 // MARK: - Claude Code 请求明细与测速解析
 
 enum ClaudeRequestParser {
-    private static let keyType = Array(#""type":"#.utf8)
-    private static let keyUUID = Array(#""uuid":"#.utf8)
-    private static let keyParent = Array(#""parentUuid":"#.utf8)
-    private static let keyTimestamp = Array(#""timestamp":"#.utf8)
-    private static let keyID = Array(#""id":"#.utf8)
+    private static let topKeys: Set<String> = ["type", "uuid", "parentUuid", "timestamp", "id"]
     private static let needleUsage = Array(#""usage""#.utf8)
 
     private struct ChainNode {
@@ -495,20 +566,20 @@ enum ClaudeRequestParser {
 
         LineReader.forEachLine(in: url) { line in
             guard !line.isEmpty else { return }
-            let type = LineReader.stringField(keyType, in: line)
-            let timestampText = LineReader.stringField(keyTimestamp, in: line)
-            let timestampMs = timestampText.flatMap(ISO8601.parseMillis)
+            let fields = LineReader.topLevelStrings(topKeys, in: line)
+            let type = fields["type"]
+            let timestampMs = fields["timestamp"].flatMap(ISO8601.parseMillis)
 
             if type == "api-request" {
-                if let id = LineReader.stringField(keyID, in: line), let timestampMs {
+                if let id = fields["id"], let timestampMs {
                     apiRequests[id] = timestampMs
                 }
                 return
             }
 
-            if let uuid = LineReader.stringField(keyUUID, in: line) {
+            if let uuid = fields["uuid"] {
                 chain[uuid] = ChainNode(
-                    parent: LineReader.stringField(keyParent, in: line),
+                    parent: fields["parentUuid"],
                     timestampMs: timestampMs,
                     isAttachment: type == "attachment"
                 )
@@ -769,25 +840,35 @@ enum CodexRequestParser {
                 else { return }
 
                 let current = parseCumulative(totalDict)
-                let deltaInput = max(0, current.input - prevTotal.input)
-                let deltaCached = max(0, current.cached - prevTotal.cached)
-                let deltaOutput = max(0, current.output - prevTotal.output)
                 let lastDict = info["last_token_usage"] as? [String: Any]
                 let lastUsage = lastDict.map(parseCumulative)
 
-                if deltaInput == 0 && deltaCached == 0 && deltaOutput == 0 { return }
+                // 分叉或恢复会话的首条 token_count 的 total_token_usage 包含父会话累计值：此时优先用 last_token_usage 作为本次增量
+                let delta: Cumulative
+                if prevTotal == Cumulative(), let lastUsage,
+                   current.input > lastUsage.input || current.output > lastUsage.output {
+                    delta = lastUsage
+                } else {
+                    delta = Cumulative(
+                        input: max(0, current.input - prevTotal.input),
+                        cached: max(0, current.cached - prevTotal.cached),
+                        output: max(0, current.output - prevTotal.output)
+                    )
+                }
+
+                if delta.input == 0 && delta.cached == 0 && delta.output == 0 { return }
                 prevTotal = current
                 eventIndex += 1
                 let timing = timer.finish(tokenCountMs: tsMs, last: lastUsage)
 
                 let date = tsText.flatMap(ISO8601.parse) ?? Date(timeIntervalSince1970: 0)
                 guard date >= cutoff else { return }
-                let freshInput = max(0, deltaInput - deltaCached)
+                let freshInput = max(0, delta.input - delta.cached)
                 records.append(RequestRecord(
                     id: "codex:\(fileTag):\(eventIndex)",
                     tool: .codex, timestamp: date, model: currentModel,
-                    inputTokens: freshInput, outputTokens: deltaOutput,
-                    cacheReadTokens: deltaCached, cacheWriteTokens: 0,
+                    inputTokens: freshInput, outputTokens: delta.output,
+                    cacheReadTokens: delta.cached, cacheWriteTokens: 0,
                     latencyMs: timing?.latencyMs, firstTokenMs: timing?.firstTokenMs
                 ))
                 return
@@ -802,11 +883,11 @@ enum CodexRequestParser {
         return records
     }
 
+    /// Codex 的 input_tokens 已含 cached_input_tokens，output_tokens 已含 reasoning_output_tokens，切勿重复相加
     private static func parseCumulative(_ dict: [String: Any]) -> Cumulative {
         let input = (dict["input_tokens"] as? NSNumber)?.intValue ?? 0
         let cached = (dict["cached_input_tokens"] as? NSNumber)?.intValue ?? 0
-        let output = ((dict["output_tokens"] as? NSNumber)?.intValue ?? 0)
-            + ((dict["reasoning_output_tokens"] as? NSNumber)?.intValue ?? 0)
+        let output = (dict["output_tokens"] as? NSNumber)?.intValue ?? 0
         return Cumulative(input: input, cached: cached, output: output)
     }
 

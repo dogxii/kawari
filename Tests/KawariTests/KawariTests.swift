@@ -1541,13 +1541,14 @@ struct StatsTests {
     }
 
     @Test func claudeParserExtractsTokensSpeedAndTTFT() throws {
-        // user(t=0) -> attachment(t=5s, skipped) -> api-request(t=1s) -> thinking block(t=4s, thinkingDurationMs=2000 => firstOut=2s => TTFT=1s) -> final block(t=6s => latency=5s, gen=4s)
+        // 故意把 message.type:"message" 放在顶层 type:"assistant" 前面，验证顶层扫描不会被嵌套字段误导
+        // user(t=0) -> attachment(t=5s, skipped) -> api-request(t=1s) -> thinking block(t=4s, thinkingDurationMs=2000 => firstOut=2s => TTFT=1s) -> final block(t=6s => latency=5s)
         let lines = [
-            #"{"type":"user","uuid":"u1","timestamp":"2027-01-15T10:00:00.000Z","message":{"content":"hi"}}"#,
+            #"{"uuid":"u1","message":{"type":"message","content":"hi"},"type":"user","timestamp":"2027-01-15T10:00:00.000Z"}"#,
             #"{"type":"attachment","uuid":"a1","parentUuid":"u1","timestamp":"2027-01-15T10:00:05.000Z"}"#,
             #"{"type":"api-request","id":"req1","timestamp":"2027-01-15T10:00:01.000Z"}"#,
-            #"{"type":"assistant","uuid":"m1","parentUuid":"a1","requestRef":"req1","apiBlockIndex":0,"thinkingDurationMs":2000,"timestamp":"2027-01-15T10:00:04.000Z","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","content":[{"type":"thinking"}],"usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":900,"cache_creation_input_tokens":0}}}"#,
-            #"{"type":"assistant","uuid":"m2","parentUuid":"m1","apiBlockIndex":1,"timestamp":"2027-01-15T10:00:06.000Z","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","content":[{"type":"text"}],"usage":{"input_tokens":100,"output_tokens":400,"cache_read_input_tokens":900,"cache_creation_input_tokens":0}}}"#,
+            #"{"parentUuid":"a1","requestRef":"req1","apiBlockIndex":0,"thinkingDurationMs":2000,"message":{"id":"msg_1","type":"message","model":"claude-sonnet-4-5-20250929","content":[{"type":"thinking"}],"usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":900,"cache_creation_input_tokens":0}},"type":"assistant","uuid":"m1","timestamp":"2027-01-15T10:00:04.000Z"}"#,
+            #"{"parentUuid":"m1","apiBlockIndex":1,"message":{"id":"msg_1","type":"message","model":"claude-sonnet-4-5-20250929","content":[{"type":"text"}],"usage":{"input_tokens":100,"output_tokens":400,"cache_read_input_tokens":900,"cache_creation_input_tokens":0}},"type":"assistant","uuid":"m2","timestamp":"2027-01-15T10:00:06.000Z"}"#,
         ].joined(separator: "\n") + "\n"
         box.write(lines, ".claude/projects/demo/s.jsonl")
         let cutoff = ISO8601.parse("2027-01-01T00:00:00Z")!
@@ -1558,18 +1559,18 @@ struct StatsTests {
         #expect(r.inputTokens == 100 && r.outputTokens == 400 && r.cacheReadTokens == 900)
         #expect(r.latencyMs == 5000)
         #expect(r.firstTokenMs == 1000)
-        #expect(r.generationMs == 4000)
-        #expect(Int((r.tokensPerSecond ?? 0).rounded()) == 100)  // 400 tok / 4s
+        #expect(Int((r.tokensPerSecond ?? 0).rounded()) == 80)  // 400 tok / 5s（含首字等待，与 cc-switch 一致）
         #expect(Int(((r.cacheHitRate ?? 0) * 100).rounded()) == 90)
     }
 
     @Test func codexParserExtractsDeltaTokensTimingAndTTFT() throws {
         let startMs = ISO8601.parseMillis("2027-01-15T10:00:00.000Z")!
+        // 含 reasoning_output_tokens（为 output_tokens 的子集，不可双算）以及恢复会话时 total > last 的场景
         let lines = [
             #"{"type":"turn_context","timestamp":"2027-01-15T10:00:00.000Z","payload":{"model":"gpt-5.4"}}"#,
             #"{"type":"event_msg","timestamp":"2027-01-15T10:00:03.000Z","payload":{"type":"item_completed","started_at_ms":\#(startMs + 1500),"item":{"type":"AgentMessage"}}}"#,
-            #"{"type":"response_item","timestamp":"2027-01-15T10:00:04.500Z","payload":{"type":"message","role":"assistant"}}"#,
-            #"{"type":"event_msg","timestamp":"2027-01-15T10:00:04.500Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":300,"total_tokens":1300}}}}"#,
+            #"{"type":"response_item","timestamp":"2027-01-15T10:00:05.000Z","payload":{"type":"message","role":"assistant"}}"#,
+            #"{"type":"event_msg","timestamp":"2027-01-15T10:00:05.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"cached_input_tokens":4000,"output_tokens":1300,"reasoning_output_tokens":900,"total_tokens":6300},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":300,"reasoning_output_tokens":200,"total_tokens":1300}}}}"#,
         ].joined(separator: "\n") + "\n"
         box.write(lines, ".codex/sessions/2027/01/15/rollout-1.jsonl")
         let cutoff = ISO8601.parse("2027-01-01T00:00:00Z")!
@@ -1577,13 +1578,12 @@ struct StatsTests {
         #expect(records.count == 1)
         let r = try #require(records.first)
         #expect(r.model == "gpt-5.4")
-        #expect(r.inputTokens == 200)       // 1000 total - 800 cached
+        #expect(r.inputTokens == 200)       // 1000 last input - 800 cached（没把父会话 5000 算进来）
         #expect(r.cacheReadTokens == 800)
-        #expect(r.outputTokens == 300)
-        #expect(r.latencyMs == 4500)
+        #expect(r.outputTokens == 300)      // 未重复累加 reasoning_output_tokens
+        #expect(r.latencyMs == 5000)
         #expect(r.firstTokenMs == 1500)
-        #expect(r.generationMs == 3000)
-        #expect(Int((r.tokensPerSecond ?? 0).rounded()) == 100)
+        #expect(Int((r.tokensPerSecond ?? 0).rounded()) == 60)  // 300 tok / 5s
     }
 
     @Test func agyLedgerAndNativeSQLiteProtobufTimingWorkEndToEnd() throws {
@@ -1594,7 +1594,7 @@ struct StatsTests {
         let transcriptRel = ".gemini/antigravity-cli/brain/\(session)/.system_generated/logs/transcript_full.jsonl"
         let lines = [
             #"{"step_index":1,"type":"USER_INPUT","content":"Model Selection changed to Gemini 3.8 Flash (High).","created_at":"\#(t1)"}"#,
-            #"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\#(t2)","input_tokens":500,"output_tokens":200,"cache_read_tokens":1500,"cache_write_tokens":0}"#,
+            #"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\#(t2)","input_tokens":500,"output_tokens":320,"cache_read_tokens":1500,"cache_write_tokens":0}"#,
         ].joined(separator: "\n") + "\n"
         box.write(lines, transcriptRel)
 
@@ -1630,7 +1630,7 @@ struct StatsTests {
         let ledger = AgyLedger(roots: box.paths.agyBrains)
         let totals = ledger.totals(now: now)
         #expect(totals.loaded)
-        #expect(totals.today == 2200)
+        #expect(totals.today == 2320)
 
         let store = StatsStore(paths: box.paths)
         let records = store.records(now: now)
@@ -1640,19 +1640,18 @@ struct StatsTests {
         #expect(r.model == "gemini-4-carbon-high")
         #expect(r.firstTokenMs == 1200)
         #expect(r.latencyMs == 3200)
-        #expect(r.generationMs == 2000)
-        #expect(Int((r.tokensPerSecond ?? 0).rounded()) == 100)  // 200 tok / 2s
+        #expect(Int((r.tokensPerSecond ?? 0).rounded()) == 100)  // 320 tok / 3.2s
     }
 
     @Test func statsSummaryUsesWeightedSpeedAndMedianTTFT() {
         let t = Date(timeIntervalSince1970: 1_900_000_000)
         let records = [
-            // 100 tok in 1s (gen=1000ms), ttft=500ms
+            // 100 tok in 1s (latency=1000ms), ttft=500ms
             RequestRecord(id: "1", tool: .claude, timestamp: t, model: "m", inputTokens: 100, outputTokens: 100,
-                          cacheReadTokens: 900, cacheWriteTokens: 0, latencyMs: 1500, firstTokenMs: 500),
-            // 900 tok in 19s (gen=19000ms), ttft=1500ms -> 加权总速度 = 1000 / 20 = 50 tok/s（若逐条平均会错成 73.7）
+                          cacheReadTokens: 900, cacheWriteTokens: 0, latencyMs: 1000, firstTokenMs: 500),
+            // 900 tok in 19s (latency=19000ms), ttft=1500ms -> 加权总速度 = 1000 / 20 = 50 tok/s（若逐条平均会错成 73.7）
             RequestRecord(id: "2", tool: .codex, timestamp: t, model: "m", inputTokens: 100, outputTokens: 900,
-                          cacheReadTokens: 900, cacheWriteTokens: 0, latencyMs: 20500, firstTokenMs: 1500),
+                          cacheReadTokens: 900, cacheWriteTokens: 0, latencyMs: 19000, firstTokenMs: 1500),
             // 输出 < 20 token：不计入速度样本，但计入总请求与 TTFT
             RequestRecord(id: "3", tool: .agy, timestamp: t, model: "m", inputTokens: 50, outputTokens: 10,
                           cacheReadTokens: 0, cacheWriteTokens: 0, latencyMs: 1200, firstTokenMs: 1000),

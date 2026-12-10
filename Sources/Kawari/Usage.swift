@@ -412,8 +412,8 @@ final class CodexLedger: @unchecked Sendable {
         else { return }
         let total = (usage["total_tokens"] as? NSNumber)?.intValue ?? 0
         let count = total > 0 ? total
-            : ["input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens"]
-                .reduce(0) { $0 + ((usage[$1] as? NSNumber)?.intValue ?? 0) }
+            : ((usage["input_tokens"] as? NSNumber)?.intValue ?? 0)
+                + ((usage["output_tokens"] as? NSNumber)?.intValue ?? 0)
         guard count > 0 else { return }
         let day = scanner.calendar.startOfDay(for: stamp)
         if let prev = sessionMax[filePath] {
