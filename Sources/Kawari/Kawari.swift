@@ -24,6 +24,7 @@ final class Kawari {
     private let clock: () -> Date
     private let ledger: Ledger
     private let codexLedger: CodexLedger
+    private let agyLedger: AgyLedger
     private let maintain: Bool
     private var totalsByTool: [Tool: Ledger.Totals] = [:]
     private var loginPoll: Timer?
@@ -46,6 +47,7 @@ final class Kawari {
         self.agyRefreshInterval = agyRefreshInterval
         ledger = Ledger(root: paths.projects)
         codexLedger = CodexLedger(root: paths.codexSessions)
+        agyLedger = AgyLedger(roots: paths.agyBrains)
         if maintain {
             Hook.upgrade(paths)
             Zsh.upgrade(paths)
@@ -85,15 +87,12 @@ final class Kawari {
         }
     }
 
-    /// AGY 无本地 token 日志，不展示 Token 用量区
-    var supportsLocalTokens: Bool { tool != .agy }
-
     // MARK: 切换工具
 
     func selectTool(_ newTool: Tool) {
         guard newTool != tool else { return }
         tool = newTool
-        totals = totalsByTool[newTool] ?? Ledger.Totals(loaded: newTool == .agy)
+        totals = totalsByTool[newTool] ?? Ledger.Totals()
         reload()
     }
 
@@ -265,11 +264,14 @@ final class Kawari {
                 }
             }
         case .agy:
-            let empty = Ledger.Totals(loaded: true)
-            totalsByTool[.agy] = empty
-            if totals != empty {
-                totals = empty
-                onChange()
+            agyLedger.refresh(now: clock()) { totals in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.totalsByTool[.agy] = totals
+                    guard self.tool == .agy, self.totals != totals else { return }
+                    self.totals = totals
+                    onChange()
+                }
             }
             refreshAgyUsageIfNeeded()
         }

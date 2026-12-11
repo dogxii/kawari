@@ -21,8 +21,9 @@
 /* 面板：用量 */
 "Token 用量" = "Tokens";
 "今天" = "Today";
+"14 天" = "14-day";
 "正在统计…" = "Counting…";
-"本地会话记录里的 token 数，含缓存读写" = "Tokens in local session transcripts, including cache reads and writes";
+"本地会话记录里的 token 数，含缓存读写 · 点击查看速度与明细" = "Tokens in local session transcripts, including cache reads and writes · Click for speed & request logs";
 
 /* 面板：接入与操作 */
 "接入 Claude Code" = "Connect Claude Code";
@@ -43,6 +44,7 @@
 "添加 %@ 账号…" = "Add %@ Account…";
 "当前工具" = "Tool";
 "刷新额度" = "Refresh Limits";
+"用量与请求统计…" = "Usage & Speed Stats…";
 "取消登录" = "Cancel Sign-In";
 "开机启动" = "Open at Login";
 "退出 kawari" = "Quit kawari";
@@ -122,3 +124,34 @@
 "请检查网络连接，或直接前往 GitHub 查看新版本。" = "Check your internet connection, or visit GitHub to view releases.";
 "打开 GitHub" = "Open GitHub";
 "好" = "OK";
+
+/* 统计窗口 */
+"用量与请求统计" = "Usage & Request Stats";
+"全部" = "All";
+"重新扫描本地会话日志" = "Rescan local session transcripts";
+"正在扫描…" = "Scanning…";
+"正在扫描本地会话日志…" = "Scanning local session transcripts…";
+"所选时间范围内暂无请求记录" = "No requests recorded in this range";
+"总 Token" = "Total Tokens";
+"输入 %@ · 输出 %@" = "In %@ · Out %@";
+"输出速度" = "Output Speed";
+"基于 %lld 次有效回复" = "Across %lld responses";
+"暂无测速样本" = "No speed samples yet";
+"首字时间" = "Time to First Token";
+"中位数（%lld 次）" = "Median (%lld)";
+"暂无首字数据" = "No TTFT samples yet";
+"极快" = "Fast";
+"流畅" = "Good";
+"偏慢" = "Slow";
+"缓存命中 %@（%@）" = "Cache hit %@ (%@)";
+"无缓存读取" = "No cache reads";
+"模型分布" = "Top Models";
+"占比 · 速度" = "Share · Speed";
+"暂无模型记录" = "No model data yet";
+"最近请求" = "Recent Requests";
+"首字　·　速度　·　耗时" = "TTFT  ·  Speed  ·  Duration";
+"缓存 %@" = "Cache %@";
+"%lld 次" = "%lld reqs";
+"共 %lld 次请求" = "%lld requests";
+"共 %lld 次请求（显示最近 %lld 条）" = "%lld requests (latest %lld)";
+"总计 %@（输入 %lld · 输出 %lld · 缓存读 %lld · 缓存写 %lld）" = "Total %@ (In %lld · Out %lld · Cache Read %lld · Cache Write %lld)";

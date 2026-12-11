@@ -34,6 +34,7 @@ final class PanelView: NSView {
     var quotaDisplay: QuotaDisplay = .used { didSet { if quotaDisplay != oldValue { sync() } } }
     var updateAvailable = false { didSet { if updateAvailable != oldValue { footer.updateAvailable = updateAvailable } } }
     var onResize: (NSSize) -> Void = { _ in }
+    var onOpenStats: () -> Void = {}
 
     init(kawari: Kawari, menu: NSMenu, rowMenu: @escaping (Account) -> NSMenu) {
         self.kawari = kawari
@@ -44,6 +45,7 @@ final class PanelView: NSView {
         [summary, usage, footer].forEach(addSubview)
         summary.onCycleTool = { [unowned self] in switchTool(kawari.tool.next) }
         summary.onSelectTool = { [unowned self] in switchTool($0) }
+        usage.onClick = { [unowned self] in onOpenStats() }
         footer.onAdd = { [unowned self] in add() }
         footer.onMore = { [unowned self] button in
             more.popUp(positioning: nil, at: CGPoint(x: 0, y: button.bounds.maxY + 4), in: button)
@@ -77,6 +79,7 @@ final class PanelView: NSView {
         hoveredKey = nil
         summary.resetHover()
         rows.forEach { $0.resetHover() }
+        usage.resetHover()
         footer.resetHover()
         updateCard()
     }
@@ -132,8 +135,7 @@ final class PanelView: NSView {
             }
             banner?.tool = kawari.tool
         }
-        usage.isHidden = !kawari.supportsLocalTokens
-        if kawari.supportsLocalTokens { usage.update(kawari.totals) }
+        usage.update(kawari.totals)
         layoutPanel()
         updateCard()
         needsDisplay = true
@@ -166,11 +168,10 @@ final class PanelView: NSView {
         y -= AccountRow.padding
         separate()
 
-        if kawari.supportsLocalTokens {
-            usage.frame = CGRect(x: 0, y: y, width: width, height: UsageView.height)
-            y += UsageView.height
-            separate()
-        }
+        usage.frame = CGRect(x: outer, y: y - UsageView.padding, width: width - outer * 2,
+                             height: UsageView.height + UsageView.padding * 2)
+        y += UsageView.height
+        separate()
 
         // 按钮在操作栏里垂直居中，操作栏上下各留出与 gap 相当的空白
         footer.frame = CGRect(x: 0, y: y - Self.gap + 2, width: width, height: Footer.height)
@@ -440,18 +441,33 @@ private final class ToolButton: NSView {
             NSColor.labelColor.withAlphaComponent(pressed ? 0.14 : 0.08).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
         }
+        ToolIcon.draw(tool, in: bounds.insetBy(dx: 5, dy: 5))
+    }
+}
+
+/// Claude / Codex / Antigravity 官方 24×24 矢量标志与品牌色（面板与统计窗口共用）
+@MainActor
+enum ToolIcon {
+    static func color(for tool: Tool) -> NSColor {
+        switch tool {
+        case .claude: NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1)  // #D97757
+        case .codex: .labelColor
+        case .agy: NSColor(srgbRed: 0.259, green: 0.522, blue: 0.957, alpha: 1)     // #4285F4
+        }
+    }
+
+    static func draw(_ tool: Tool, in rect: CGRect, tint: NSColor? = nil) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let iconRect = bounds.insetBy(dx: 5, dy: 5)
-        let (path, color): (CGPath, NSColor) = switch tool {
-        case .claude: (Self.claudePath, NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1))  // #D97757
-        case .codex: (Self.codexPath, .labelColor)
-        case .agy: (Self.agyPath, NSColor(srgbRed: 0.259, green: 0.522, blue: 0.957, alpha: 1))  // #4285F4
+        let path: CGPath = switch tool {
+        case .claude: claudePath
+        case .codex: codexPath
+        case .agy: agyPath
         }
         ctx.saveGState()
-        ctx.translateBy(x: iconRect.minX, y: iconRect.minY)
-        ctx.scaleBy(x: iconRect.width / 24, y: iconRect.height / 24)
+        ctx.translateBy(x: rect.minX, y: rect.minY)
+        ctx.scaleBy(x: rect.width / 24, y: rect.height / 24)
         ctx.addPath(path)
-        ctx.setFillColor(color.cgColor)
+        ctx.setFillColor((tint ?? color(for: tool)).cgColor)
         ctx.fillPath()
         ctx.restoreGState()
     }
@@ -956,16 +972,47 @@ private final class Banner: NSView {
 @MainActor
 private final class UsageView: NSView {
     static let height: CGFloat = 52
+    static let padding: CGFloat = 5
     private var totals = Ledger.Totals()
+    private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var pressed = false { didSet { if pressed != oldValue { needsDisplay = true } } }
+    var onClick: () -> Void = {}
 
     override var isFlipped: Bool { true }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        toolTip = String(localized: "本地会话记录里的 token 数，含缓存读写")
+        toolTip = String(localized: "本地会话记录里的 token 数，含缓存读写 · 点击查看速度与明细")
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(String(localized: "Token 用量"))
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func resetHover() {
+        hovered = false
+        pressed = false
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.filter { $0.owner === self }.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; pressed = false }
+    override func mouseDown(with event: NSEvent) { pressed = true }
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        pressed = false
+        if inside { onClick() }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick()
+        return true
+    }
 
     func update(_ totals: Ledger.Totals) {
         self.totals = totals
@@ -973,21 +1020,27 @@ private final class UsageView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let left = PanelView.inset, right = bounds.width - PanelView.inset
-        Text.section(String(localized: "Token 用量"), at: CGPoint(x: left, y: 0))
+        if hovered || pressed {
+            NSColor.labelColor.withAlphaComponent(pressed ? 0.12 : 0.06).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+        }
+        let left = PanelView.bleed, right = bounds.width - PanelView.bleed, top = Self.padding
+        Text.section(String(localized: "Token 用量"), at: CGPoint(x: left, y: top))
+        Text.draw("›", Text.sectionFont, hovered ? .labelColor : .tertiaryLabelColor,
+                  in: CGRect(x: right - 14, y: top - 1, width: 14, height: 15), align: .right)
         guard totals.loaded else {
             Text.draw(String(localized: "正在统计…"), Text.caption, .secondaryLabelColor,
-                      in: CGRect(x: left, y: 24, width: right - left, height: 15))
+                      in: CGRect(x: left, y: top + 24, width: right - left, height: 15))
             return
         }
-        stat(String(localized: "今天"), totals.today, x: left)
-        stat(String(localized: "7 天"), totals.week, x: left + 72)
-        sparkline(CGRect(x: right - 98, y: 22, width: 98, height: 30))
+        stat(String(localized: "今天"), totals.today, x: left, top: top)
+        stat(String(localized: "7 天"), totals.week, x: left + 72, top: top)
+        sparkline(CGRect(x: right - 98, y: top + 22, width: 98, height: 30))
     }
 
-    private func stat(_ title: String, _ value: Int, x: CGFloat) {
-        Text.draw(title, Text.caption, .secondaryLabelColor, in: CGRect(x: x, y: 21, width: 68, height: 15))
-        Text.draw(Format.tokens(value), Text.stat, .labelColor, in: CGRect(x: x, y: 35, width: 68, height: 17))
+    private func stat(_ title: String, _ value: Int, x: CGFloat, top: CGFloat) {
+        Text.draw(title, Text.caption, .secondaryLabelColor, in: CGRect(x: x, y: top + 21, width: 68, height: 15))
+        Text.draw(Format.tokens(value), Text.stat, .labelColor, in: CGRect(x: x, y: top + 35, width: 68, height: 17))
     }
 
     /// 近 14 天，今天用强调色；没有用量的日子只留一道底线

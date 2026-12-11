@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SQLite3
 import Testing
 @testable import Kawari
 
@@ -1511,5 +1512,165 @@ struct UpdaterTests {
             offline.checkNow { cont.resume(returning: $0) }
         }
         #expect(res3 == .failed)
+    }
+}
+
+// MARK: - 请求速度与统计窗口
+
+struct StatsTests {
+    let box = Sandbox()
+
+    private func encodeVarint(_ value: UInt64) -> Data {
+        var v = value
+        var out = Data()
+        repeat {
+            var byte = UInt8(v & 0x7F)
+            v >>= 7
+            if v != 0 { byte |= 0x80 }
+            out.append(byte)
+        } while v != 0
+        return out
+    }
+
+    private func protoField(_ field: Int, varint: UInt64) -> Data {
+        encodeVarint(UInt64(field << 3)) + encodeVarint(varint)
+    }
+
+    private func protoField(_ field: Int, bytes: Data) -> Data {
+        encodeVarint(UInt64((field << 3) | 2)) + encodeVarint(UInt64(bytes.count)) + bytes
+    }
+
+    @Test func claudeParserExtractsTokensSpeedAndTTFT() throws {
+        // 故意把 message.type:"message" 放在顶层 type:"assistant" 前面，验证顶层扫描不会被嵌套字段误导
+        // user(t=0) -> attachment(t=5s, skipped) -> api-request(t=1s) -> thinking block(t=4s, thinkingDurationMs=2000 => firstOut=2s => TTFT=1s) -> final block(t=6s => latency=5s)
+        let lines = [
+            #"{"uuid":"u1","message":{"type":"message","content":"hi"},"type":"user","timestamp":"2027-01-15T10:00:00.000Z"}"#,
+            #"{"type":"attachment","uuid":"a1","parentUuid":"u1","timestamp":"2027-01-15T10:00:05.000Z"}"#,
+            #"{"type":"api-request","id":"req1","timestamp":"2027-01-15T10:00:01.000Z"}"#,
+            #"{"parentUuid":"a1","requestRef":"req1","apiBlockIndex":0,"thinkingDurationMs":2000,"message":{"id":"msg_1","type":"message","model":"claude-sonnet-4-5-20250929","content":[{"type":"thinking"}],"usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":900,"cache_creation_input_tokens":0}},"type":"assistant","uuid":"m1","timestamp":"2027-01-15T10:00:04.000Z"}"#,
+            #"{"parentUuid":"m1","apiBlockIndex":1,"message":{"id":"msg_1","type":"message","model":"claude-sonnet-4-5-20250929","content":[{"type":"text"}],"usage":{"input_tokens":100,"output_tokens":400,"cache_read_input_tokens":900,"cache_creation_input_tokens":0}},"type":"assistant","uuid":"m2","timestamp":"2027-01-15T10:00:06.000Z"}"#,
+        ].joined(separator: "\n") + "\n"
+        box.write(lines, ".claude/projects/demo/s.jsonl")
+        let cutoff = ISO8601.parse("2027-01-01T00:00:00Z")!
+        let records = ClaudeRequestParser.parse(box.home.appending(path: ".claude/projects/demo/s.jsonl"), cutoff: cutoff)
+        #expect(records.count == 1)
+        let r = try #require(records.first)
+        #expect(r.model == "claude-sonnet-4-5-20250929")
+        #expect(r.inputTokens == 100 && r.outputTokens == 400 && r.cacheReadTokens == 900)
+        #expect(r.latencyMs == 5000)
+        #expect(r.firstTokenMs == 1000)
+        #expect(Int((r.tokensPerSecond ?? 0).rounded()) == 80)  // 400 tok / 5s（含首字等待，与 cc-switch 一致）
+        #expect(Int(((r.cacheHitRate ?? 0) * 100).rounded()) == 90)
+    }
+
+    @Test func codexParserExtractsDeltaTokensTimingAndTTFT() throws {
+        let startMs = ISO8601.parseMillis("2027-01-15T10:00:00.000Z")!
+        // 含 reasoning_output_tokens（为 output_tokens 的子集，不可双算）以及恢复会话时 total > last 的场景
+        let lines = [
+            #"{"type":"turn_context","timestamp":"2027-01-15T10:00:00.000Z","payload":{"model":"gpt-5.4"}}"#,
+            #"{"type":"event_msg","timestamp":"2027-01-15T10:00:03.000Z","payload":{"type":"item_completed","started_at_ms":\#(startMs + 1500),"item":{"type":"AgentMessage"}}}"#,
+            #"{"type":"response_item","timestamp":"2027-01-15T10:00:05.000Z","payload":{"type":"message","role":"assistant"}}"#,
+            #"{"type":"event_msg","timestamp":"2027-01-15T10:00:05.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"cached_input_tokens":4000,"output_tokens":1300,"reasoning_output_tokens":900,"total_tokens":6300},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":300,"reasoning_output_tokens":200,"total_tokens":1300}}}}"#,
+        ].joined(separator: "\n") + "\n"
+        box.write(lines, ".codex/sessions/2027/01/15/rollout-1.jsonl")
+        let cutoff = ISO8601.parse("2027-01-01T00:00:00Z")!
+        let records = CodexRequestParser.parse(box.home.appending(path: ".codex/sessions/2027/01/15/rollout-1.jsonl"), cutoff: cutoff)
+        #expect(records.count == 1)
+        let r = try #require(records.first)
+        #expect(r.model == "gpt-5.4")
+        #expect(r.inputTokens == 200)       // 1000 last input - 800 cached（没把父会话 5000 算进来）
+        #expect(r.cacheReadTokens == 800)
+        #expect(r.outputTokens == 300)      // 未重复累加 reasoning_output_tokens
+        #expect(r.latencyMs == 5000)
+        #expect(r.firstTokenMs == 1500)
+        #expect(Int((r.tokensPerSecond ?? 0).rounded()) == 60)  // 300 tok / 5s
+    }
+
+    @Test func agyLedgerAndNativeSQLiteProtobufTimingWorkEndToEnd() throws {
+        let now = Date()
+        let t1 = ISO8601.plain.format(now - 10)
+        let t2 = ISO8601.plain.format(now - 5)
+        let session = "sess-123"
+        let transcriptRel = ".gemini/antigravity-cli/brain/\(session)/.system_generated/logs/transcript_full.jsonl"
+        let lines = [
+            #"{"step_index":1,"type":"USER_INPUT","content":"Model Selection changed to Gemini 3.8 Flash (High).","created_at":"\#(t1)"}"#,
+            #"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\#(t2)","input_tokens":500,"output_tokens":320,"cache_read_tokens":1500,"cache_write_tokens":0}"#,
+        ].joined(separator: "\n") + "\n"
+        box.write(lines, transcriptRel)
+
+        // 构造原生 conversations/<session>.db（含 protobuf 字段 20->3 与 1->(11,12,19,21)）
+        let dbURL = box.home.appending(path: ".gemini/antigravity-cli/conversations/\(session).db")
+        try FileManager.default.createDirectory(at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "CREATE TABLE steps (idx INTEGER, step_type INTEGER, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER, data BLOB);", nil, nil, nil) == SQLITE_OK)
+
+        let stepMeta = protoField(20, bytes: protoField(3, varint: 7))
+        let durFirst = protoField(1, varint: 1) + protoField(2, varint: 200_000_000)  // 1200ms
+        let durStream = protoField(1, varint: 2) + protoField(2, varint: 0)           // 2000ms
+        let resp = protoField(11, bytes: durFirst)
+            + protoField(12, bytes: durStream)
+            + protoField(19, bytes: Data("gemini-pro-orchestrator".utf8))
+            + protoField(21, bytes: Data("gemini-4-carbon-high".utf8))
+        let genData = protoField(1, bytes: resp)
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var stmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(db, "INSERT INTO steps VALUES (2, 15, ?1)", -1, &stmt, nil) == SQLITE_OK)
+        stepMeta.withUnsafeBytes { _ = sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), transient) }
+        #expect(sqlite3_step(stmt) == SQLITE_DONE)
+        sqlite3_finalize(stmt)
+
+        #expect(sqlite3_prepare_v2(db, "INSERT INTO gen_metadata VALUES (7, ?1)", -1, &stmt, nil) == SQLITE_OK)
+        genData.withUnsafeBytes { _ = sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), transient) }
+        #expect(sqlite3_step(stmt) == SQLITE_DONE)
+        sqlite3_finalize(stmt)
+        sqlite3_close(db)
+
+        let ledger = AgyLedger(roots: box.paths.agyBrains)
+        let totals = ledger.totals(now: now)
+        #expect(totals.loaded)
+        #expect(totals.today == 2320)
+
+        let store = StatsStore(paths: box.paths)
+        let records = store.records(now: now)
+        #expect(records.count == 1)
+        let r = try #require(records.first)
+        #expect(r.tool == .agy)
+        #expect(r.model == "gemini-4-carbon-high")
+        #expect(r.firstTokenMs == 1200)
+        #expect(r.latencyMs == 3200)
+        #expect(Int((r.tokensPerSecond ?? 0).rounded()) == 100)  // 320 tok / 3.2s
+    }
+
+    @Test func statsSummaryUsesWeightedSpeedAndMedianTTFT() {
+        let t = Date(timeIntervalSince1970: 1_900_000_000)
+        let records = [
+            // 100 tok in 1s (latency=1000ms), ttft=500ms
+            RequestRecord(id: "1", tool: .claude, timestamp: t, model: "m", inputTokens: 100, outputTokens: 100,
+                          cacheReadTokens: 900, cacheWriteTokens: 0, latencyMs: 1000, firstTokenMs: 500),
+            // 900 tok in 19s (latency=19000ms), ttft=1500ms -> 加权总速度 = 1000 / 20 = 50 tok/s（若逐条平均会错成 73.7）
+            RequestRecord(id: "2", tool: .codex, timestamp: t, model: "m", inputTokens: 100, outputTokens: 900,
+                          cacheReadTokens: 900, cacheWriteTokens: 0, latencyMs: 19000, firstTokenMs: 1500),
+            // 输出 < 20 token：不计入速度样本，但计入总请求与 TTFT
+            RequestRecord(id: "3", tool: .agy, timestamp: t, model: "m", inputTokens: 50, outputTokens: 10,
+                          cacheReadTokens: 0, cacheWriteTokens: 0, latencyMs: 1200, firstTokenMs: 1000),
+        ]
+        let summary = StatsSummary.aggregate(records)
+        #expect(summary.requests == 3)
+        #expect(summary.speedSampleCount == 2)
+        #expect(Int((summary.tokensPerSecond ?? 0).rounded()) == 50)
+        #expect(summary.medianFirstTokenMs == 1000)
+        #expect(Format.speed(summary.tokensPerSecond) == "50 tok/s")
+        #expect(Format.durationMs(summary.medianFirstTokenMs) == "1.0s")
+        #expect(Format.hitRate(summary.cacheHitRate) == "87.8%")
+        #expect(summary.topModels.count == 1)
+        #expect(summary.topModels[0].tokens == summary.totalTokens)
+
+        let hourly = StatsSummary.buckets(records, range: .today, now: t)
+        #expect(hourly.count == 24)
+        #expect(hourly.reduce(0) { $0 + $1.tokens } == summary.totalTokens)
+        let weekly = StatsSummary.buckets(records, range: .sevenDays, now: t)
+        #expect(weekly.count == 7 && weekly.last?.isCurrent == true && weekly.last?.tokens == summary.totalTokens)
     }
 }
